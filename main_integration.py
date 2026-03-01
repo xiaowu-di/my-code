@@ -9,7 +9,8 @@ from ship_performance_model import ShipParameters, ShipPerformanceModel
 from weather_impact_model import WeatherImpactModel
 from insga2_core import INSGA_II, RouteProblem, Individual, OptimizationConfig, config, ResultPlotter
 from rolling_optimizer import DynamicRouteOptimizer, RouteVisualizer
-from comparison_tools import StandardNSGAII, PerformanceMetrics, AlgorithmComparison
+from comparison_tools import (StandardNSGAII, MOEAD, SPEA2, MOPSO,
+                               PerformanceMetrics, AlgorithmComparison)
 from gebco_processor_layered import GEBCOProcessorLayered
 
 # 设置中文字体
@@ -110,7 +111,6 @@ class ShipRouteOptimizationPipeline:
         print(f"✓ 气象数据: {self.weather_nc_path}")
         print(f"✓ 波浪数据: {self.wave_nc_path}")
 
-        # 检查GEBCO文件
         npy_exists = self.gebco_npy_path and Path(self.gebco_npy_path).exists()
         tif_exists = self.gebco_tif_path and Path(self.gebco_tif_path).exists()
 
@@ -161,7 +161,6 @@ class ShipRouteOptimizationPipeline:
     def _load_gebco_dual_grid(self):
         """加载GEBCO双栅格系统"""
         try:
-            # 使用新的双栅格版本
             processor = GEBCOProcessorLayered(
                 npy_file=self.gebco_npy_path,
                 tif_file=self.gebco_tif_path,
@@ -170,17 +169,15 @@ class ShipRouteOptimizationPipeline:
                 port_radius_km=50,
                 buffer_km=2,
                 land_buffer_km=1,
-                auto_rebuild=True  # 旧格式自动重建
+                auto_rebuild=True
             )
 
-            # 验证双栅格
             print("\n  双栅格状态:")
             print(f"    grid_map (优化用): {processor.grid_map.shape}, "
                   f"障碍 {np.sum(processor.grid_map):,} 像元")
             print(f"    land_only_map (可视化用): {processor.land_only_map.shape}, "
                   f"障碍 {np.sum(processor.land_only_map):,} 像元")
 
-            # 验证起终点
             start_nav = processor.is_navigable(self.start_pos[0], self.start_pos[1])
             end_nav = processor.is_navigable(self.end_pos[0], self.end_pos[1])
             print(f"\n  起点可航行: {'✓' if start_nav else '✗'}")
@@ -200,6 +197,9 @@ class ShipRouteOptimizationPipeline:
             print("  将在无陆地检测的情况下运行")
             return None
 
+    # ================================================================
+    #  单次优化实验
+    # ================================================================
     def run_single_optimization(self, start_time_idx: int = 0,
                                 algorithm: str = 'INSGA-II',
                                 show_collision_check: bool = True):
@@ -214,20 +214,28 @@ class ShipRouteOptimizationPipeline:
             weather_model=self.weather_impact_model,
             ship_model=self.ship_model,
             start_time_idx=start_time_idx,
-            grid_processor=self.grid_processor  # 传入双栅格处理器
+            grid_processor=self.grid_processor
         )
 
         if algorithm == 'INSGA-II':
             optimizer = INSGA_II(problem, config)
-        else:
+        elif algorithm == 'NSGA-II':
             optimizer = StandardNSGAII(problem, config)
+        elif algorithm == 'MOEA/D':
+            optimizer = MOEAD(problem, config)
+        elif algorithm == 'SPEA2':
+            optimizer = SPEA2(problem, config)
+        elif algorithm == 'MOPSO':
+            optimizer = MOPSO(problem, config)
+        else:
+            print(f"未知算法: {algorithm}，使用INSGA-II")
+            optimizer = INSGA_II(problem, config)
 
         history = optimizer.evolve()
 
         print(f"\n优化完成！")
         print(f"Pareto前沿规模: {len(optimizer.best_solutions)}")
 
-        # 绘制结果
         if optimizer.best_solutions:
             self._plot_optimization_results(optimizer, history, show_collision_check)
 
@@ -235,31 +243,25 @@ class ShipRouteOptimizationPipeline:
 
     def _plot_optimization_results(self, optimizer, history, show_collision_check: bool = True):
         """绘制优化结果（使用ResultPlotter）"""
-
-        # 使用新的ResultPlotter类
         plotter = ResultPlotter(optimizer, history, self.grid_processor)
 
-        # 绘制各图表
         plotter.plot_pareto_front(save_path='pareto_front.png')
         plotter.plot_convergence(save_path='convergence.png')
         plotter.plot_best_solution_info(save_path='best_solution_info.png')
 
         if self.grid_processor:
-            # 使用land_only_map可视化（浅水区不显示为障碍）
             plotter.plot_route_on_grid(
                 route_idx=0,
                 save_path='best_route_land_only.png',
                 show_land_only=True
             )
 
-            # 多航线对比
             plotter.plot_multiple_routes_on_grid(
                 n_routes=5,
                 save_path='multi_routes_comparison.png',
                 show_land_only=True
             )
 
-            # 可选：双栅格对比图
             if hasattr(self.grid_processor, 'plot_dual_comparison'):
                 best_sol = min(optimizer.best_solutions, key=lambda x: x.objectives[0])
                 self.grid_processor.plot_dual_comparison(
@@ -267,10 +269,30 @@ class ShipRouteOptimizationPipeline:
                     save_path='dual_grid_comparison.png'
                 )
 
-    def run_algorithm_comparison(self, start_time_idx: int = 0, n_runs: int = 1):
-        """运行算法对比实验"""
+    # ================================================================
+    #  多算法对比实验（增强版）
+    # ================================================================
+    def run_algorithm_comparison(self, start_time_idx: int = 0, n_runs: int = 1,
+                                 algorithms: list = None):
+        """
+        运行多算法对比实验（增强版 - CDP统一版）
+
+        Parameters
+        ----------
+        start_time_idx : int
+            起始时间索引
+        n_runs : int
+            独立运行次数（论文建议≥5次）
+        algorithms : list
+            参与对比的算法列表，默认全部5种
+        """
+        if algorithms is None:
+            algorithms = ['INSGA-II', 'NSGA-II', 'MOEA/D', 'SPEA2', 'MOPSO']
+
         print(f"\n{'=' * 80}")
-        print("INSGA-II vs 标准NSGA-II 对比实验")
+        print(f"多算法对比实验（{len(algorithms)}种算法 - CDP统一版）")
+        print(f"参与算法: {', '.join(algorithms)}")
+        print(f"独立运行次数: {n_runs}")
         print(f"{'=' * 80}")
 
         problem = RouteProblem(
@@ -282,22 +304,31 @@ class ShipRouteOptimizationPipeline:
             grid_processor=self.grid_processor
         )
 
-        insga_results, nsga_results = AlgorithmComparison.run_comparison(
-            problem, config, n_runs=n_runs
+        # 调用多算法对比接口（CDP统一版）
+        all_results = AlgorithmComparison.run_comparison(
+            problem, config, n_runs=n_runs, algorithms=algorithms
         )
 
-        AlgorithmComparison.plot_comparison(
-            insga_results, nsga_results,
-            save_path='comparison_results.png'
+        # 绘制多算法对比图表
+        AlgorithmComparison.plot_multi_comparison(
+            all_results,
+            save_path='multi_algorithm_comparison.png'
         )
 
-        return insga_results, nsga_results
+        # 打印统计汇总（论文用）
+        AlgorithmComparison.print_statistical_summary(all_results)
 
+        return all_results
+
+    # ================================================================
+    #  完整航程规划（滚动时域）
+    # ================================================================
     def run_full_voyage_planning(self, decision_strategy: str = 'balanced',
-                                 show_collision_check: bool = True):
+                                 show_collision_check: bool = True,
+                                 start_time_idx: int = 0):
         """运行完整航程规划（滚动时域）"""
         print(f"\n{'=' * 80}")
-        print(f"完整航程滚动时域规划 - 策略: {decision_strategy}")
+        print(f"完整航程滚动时域规划 - 策略: {decision_strategy}, 出发时刻: t={start_time_idx}h")
         print(f"{'=' * 80}")
 
         optimizer = DynamicRouteOptimizer(
@@ -305,7 +336,7 @@ class ShipRouteOptimizationPipeline:
             ship_model=self.ship_model,
             start_pos=self.start_pos,
             end_pos=self.end_pos,
-            start_time_idx=0,
+            start_time_idx=start_time_idx,
             planning_horizon=24,
             execution_step=1,
             grid_processor=self.grid_processor
@@ -317,80 +348,115 @@ class ShipRouteOptimizationPipeline:
             verbose=True
         )
 
-        # 可视化
         print("\n生成可视化图表...")
-        self._plot_voyage_results(results, decision_strategy, show_collision_check)
+        self._plot_voyage_results(results, decision_strategy, show_collision_check,
+                                  start_time_idx=start_time_idx)
 
         return results
 
     def _plot_voyage_results(self, results: dict, strategy: str,
-                             show_collision_check: bool = True):
+                             show_collision_check: bool = True,
+                             start_time_idx: int = 0):
         """绘制航程规划结果"""
-
         positions = results['trajectory']['positions']
+        suffix = f"{strategy}_t{start_time_idx}"
 
         # 1. 轨迹图
         RouteVisualizer.plot_trajectory(
             results,
             weather_model=self.weather_impact_model,
-            save_path=f'voyage_trajectory_{strategy}.png'
+            save_path=f'voyage_trajectory_{suffix}.png'
         )
 
         # 2. 栅格上的航线
         if self.grid_processor:
-            # === 新增：纯净版航线图（无任何标注）===
             self.grid_processor.plot_grid(
                 route_positions=positions,
-                save_path=f'voyage_clean_{strategy}.png',
+                save_path=f'voyage_clean_{suffix}.png',
                 show_land_only=True,
-                clean_mode=True,  # 关键参数
-                figsize=(20, 16)  # 可调整尺寸
+                clean_mode=True,
+                figsize=(20, 16)
             )
 
-            # 原有的带标注版本（可选）
             collision_info = self.grid_processor.check_route_collision(positions)
             collision_status = "无碰撞" if collision_info['valid'] else \
                 f"碰撞段: {len(collision_info['collision_segments'])}"
 
             self.grid_processor.plot_grid(
                 route_positions=positions,
-                title=f'完整航程 ({strategy}) - 仅陆地障碍\n{collision_status}',
-                save_path=f'voyage_land_only_{strategy}.png',
+                title=f'完整航程 ({strategy}, t={start_time_idx}h) - 仅陆地障碍\n{collision_status}',
+                save_path=f'voyage_land_only_{suffix}.png',
                 show_land_only=True,
                 show_collision_check=show_collision_check
             )
 
-            # 双栅格对比图
-            self.grid_processor.plot_dual_comparison(
-                route_positions=positions,
-                save_path=f'voyage_dual_comparison_{strategy}.png'
-            )
+            if hasattr(self.grid_processor, 'plot_dual_comparison'):
+                self.grid_processor.plot_dual_comparison(
+                    route_positions=positions,
+                    save_path=f'voyage_dual_comparison_{suffix}.png'
+                )
 
         # 3. 气象叠加图
         RouteVisualizer.plot_weather_overlay(
             results,
             weather_model=self.weather_impact_model,
-            time_idx=0,
-            save_path=f'weather_overlay_{strategy}.png'
+            time_idx=start_time_idx,
+            save_path=f'weather_overlay_{suffix}.png'
         )
 
-    def sensitivity_analysis(self, scenarios: list):
-        """敏感性分析"""
+    # ================================================================
+    #  出发时刻敏感性分析（对应论文第5章5.5.2节）
+    # ================================================================
+    def departure_time_analysis(self, departure_hours: list = None,
+                                decision_strategy: str = 'balanced'):
+        """
+        出发时刻对航线优化结果的影响分析
+
+        在同一航线、同一决策策略下，测试不同出发时刻（start_time_idx）
+        对航行成本、时间、燃油消耗等指标的影响。
+
+        Parameters
+        ----------
+        departure_hours : list
+            出发时刻列表（小时索引），默认按天间隔取样
+            数据覆盖16天×24h = 384小时，可用范围 [0, ~360]
+        decision_strategy : str
+            决策策略: 'balanced', 'cost_priority', 'time_priority'
+        """
+        if departure_hours is None:
+            # 默认：每隔2天取一个出发时刻（共8个场景）
+            # 数据范围 0~383h，预留航行时间，最大出发时刻不宜超过 ~300h
+            departure_hours = [0, 48, 96, 144, 192, 240]
+
         print(f"\n{'=' * 80}")
-        print("敏感性分析")
+        print(f"出发时刻敏感性分析（论文5.5.2节）")
+        print(f"决策策略: {decision_strategy}")
+        print(f"测试出发时刻: {departure_hours} (小时索引)")
+        print(f"数据总时长: {self.data_loader.n_times}h (约{self.data_loader.n_times // 24}天)")
         print(f"{'=' * 80}")
+
+        # 验证出发时刻不超过数据范围（预留至少48h航行时间）
+        max_allowed = self.data_loader.n_times - 48
+        valid_hours = [h for h in departure_hours if h <= max_allowed]
+        if len(valid_hours) < len(departure_hours):
+            skipped = set(departure_hours) - set(valid_hours)
+            print(f"  ⚠ 以下出发时刻超出数据范围(最大{max_allowed}h)，已跳过: {skipped}")
+        departure_hours = valid_hours
 
         all_results = []
 
-        for i, scenario in enumerate(scenarios):
-            print(f"\n场景 {i + 1}/{len(scenarios)}: {scenario['name']}")
+        for i, t_start in enumerate(departure_hours):
+            day = t_start // 24 + 1
+            hour = t_start % 24
+            scenario_name = f'第{day}天 {hour:02d}:00 出发 (t={t_start}h)'
+            print(f"\n场景 {i + 1}/{len(departure_hours)}: {scenario_name}")
 
             optimizer = DynamicRouteOptimizer(
                 weather_model=self.weather_impact_model,
                 ship_model=self.ship_model,
                 start_pos=self.start_pos,
                 end_pos=self.end_pos,
-                start_time_idx=scenario['start_time_idx'],
+                start_time_idx=t_start,
                 planning_horizon=24,
                 execution_step=1,
                 grid_processor=self.grid_processor
@@ -398,57 +464,80 @@ class ShipRouteOptimizationPipeline:
 
             results = optimizer.rolling_horizon_planning(
                 max_iterations=200,
-                decision_strategy='balanced',
+                decision_strategy=decision_strategy,
                 verbose=False
             )
 
             all_results.append({
-                'scenario': scenario['name'],
+                'scenario': scenario_name,
+                'start_time_idx': t_start,
+                'day': day,
+                'hour': hour,
                 'results': results
             })
 
-        self._plot_sensitivity_results(all_results)
+            # 打印单次结果摘要
+            print(f"  → 总成本: ${results['total_cost']:,.0f} | "
+                  f"总时间: {results['total_time']:.1f}h | "
+                  f"燃油: {results['total_fuel'] / 1000:.1f}t")
 
+        # 绘制对比图表
+        self._plot_departure_time_results(all_results, decision_strategy)
         return all_results
 
-    def _plot_sensitivity_results(self, all_results: list):
-        """绘制敏感性分析结果"""
-        fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    def _plot_departure_time_results(self, all_results: list, strategy: str):
+        """绘制出发时刻敏感性分析结果"""
+        fig, axes = plt.subplots(2, 2, figsize=(18, 14))
+        fig.suptitle(f'出发时刻对航线优化结果的影响分析\n（策略: {strategy}）',
+                     fontsize=16, fontweight='bold', y=0.98)
 
         scenarios = [r['scenario'] for r in all_results]
+        # 使用更简短的标签
+        x_labels = [f"Day{r['day']}\n{r['hour']:02d}:00" for r in all_results]
+        x_pos = np.arange(len(all_results))
 
-        # 1. 总成本
+        colors = plt.cm.Set2(np.linspace(0, 1, len(all_results)))
+
+        # 1. 总成本对比
         ax = axes[0, 0]
         costs = [r['results']['total_cost'] for r in all_results]
-        bars = ax.bar(scenarios, costs, alpha=0.8, color='steelblue')
+        bars = ax.bar(x_pos, costs, alpha=0.85, color=colors, edgecolor='gray', linewidth=0.5)
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(x_labels, fontsize=9)
         ax.set_ylabel('总成本 (USD)', fontsize=12)
-        ax.set_title('不同场景下的总成本', fontsize=14, fontweight='bold')
+        ax.set_title('(a) 不同出发时刻的总成本', fontsize=13, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
-        plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
-        # 添加数值标签
         for bar, cost in zip(bars, costs):
             ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
-                    f'${cost:,.0f}', ha='center', va='bottom', fontsize=9)
+                    f'${cost:,.0f}', ha='center', va='bottom', fontsize=8, rotation=0)
 
-        # 2. 总时间
+        # 2. 总时间对比
         ax = axes[0, 1]
         times = [r['results']['total_time'] for r in all_results]
-        bars = ax.bar(scenarios, times, alpha=0.8, color='coral')
+        bars = ax.bar(x_pos, times, alpha=0.85, color=colors, edgecolor='gray', linewidth=0.5)
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(x_labels, fontsize=9)
         ax.set_ylabel('总时间 (小时)', fontsize=12)
-        ax.set_title('不同场景下的航行时间', fontsize=14, fontweight='bold')
+        ax.set_title('(b) 不同出发时刻的航行时间', fontsize=13, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
-        plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
+        for bar, t in zip(bars, times):
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
+                    f'{t:.1f}h', ha='center', va='bottom', fontsize=8)
 
-        # 3. 燃油消耗
+        # 3. 燃油消耗对比
         ax = axes[1, 0]
         fuels = [r['results']['total_fuel'] / 1000 for r in all_results]
-        bars = ax.bar(scenarios, fuels, alpha=0.8, color='green')
+        bars = ax.bar(x_pos, fuels, alpha=0.85, color=colors, edgecolor='gray', linewidth=0.5)
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(x_labels, fontsize=9)
         ax.set_ylabel('燃油消耗 (吨)', fontsize=12)
-        ax.set_title('不同场景下的燃油消耗', fontsize=14, fontweight='bold')
+        ax.set_title('(c) 不同出发时刻的燃油消耗', fontsize=13, fontweight='bold')
         ax.grid(True, alpha=0.3, axis='y')
-        plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
+        for bar, f in zip(bars, fuels):
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
+                    f'{f:.1f}t', ha='center', va='bottom', fontsize=8)
 
-        # 4. 平均航速
+        # 4. 平均航速对比
         ax = axes[1, 1]
         avg_speeds = []
         for r in all_results:
@@ -457,21 +546,94 @@ class ShipRouteOptimizationPipeline:
             else:
                 avg_speeds.append(0)
 
-        bars = ax.bar(scenarios, avg_speeds, alpha=0.8, color='purple')
-        ax.axhline(y=19, color='r', linestyle='--', label='设计航速')
+        bars = ax.bar(x_pos, avg_speeds, alpha=0.85, color=colors, edgecolor='gray', linewidth=0.5)
+        ax.axhline(y=19, color='r', linestyle='--', linewidth=1.5, label='设计航速 (19kn)')
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(x_labels, fontsize=9)
         ax.set_ylabel('平均航速 (节)', fontsize=12)
-        ax.set_title('不同场景下的平均航速', fontsize=14, fontweight='bold')
-        ax.legend()
+        ax.set_title('(d) 不同出发时刻的平均航速', fontsize=13, fontweight='bold')
+        ax.legend(fontsize=10)
         ax.grid(True, alpha=0.3, axis='y')
-        plt.setp(ax.xaxis.get_majorticklabels(), rotation=45, ha='right')
+        for bar, s in zip(bars, avg_speeds):
+            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
+                    f'{s:.1f}kn', ha='center', va='bottom', fontsize=8)
 
-        plt.tight_layout()
-        plt.savefig('sensitivity_analysis.png', dpi=300, bbox_inches='tight')
-        print("\n✓ 敏感性分析图已保存: sensitivity_analysis.png")
+        plt.tight_layout(rect=[0, 0, 1, 0.94])
+        save_path = f'departure_time_analysis_{strategy}.png'
+        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        print(f"\n✓ 出发时刻分析图已保存: {save_path}")
         plt.show()
 
+        # 打印数值汇总表
+        self._print_departure_time_summary(all_results, strategy)
+
+    def _print_departure_time_summary(self, all_results: list, strategy: str):
+        """打印出发时刻敏感性分析的数值汇总表"""
+        print("\n" + "=" * 100)
+        print(f"出发时刻敏感性分析汇总表（策略: {strategy}）")
+        print("=" * 100)
+
+        header = (f"{'出发时刻':<22} | {'总成本(USD)':>14} | {'总时间(h)':>10} | "
+                  f"{'燃油(t)':>10} | {'平均航速(kn)':>12} | {'总距离(nm)':>12}")
+        print(header)
+        print("-" * 100)
+
+        costs, times, fuels = [], [], []
+
+        for r in all_results:
+            res = r['results']
+            cost = res['total_cost']
+            time = res['total_time']
+            fuel = res['total_fuel'] / 1000
+            dist = res['total_distance']
+            speed = dist / time if time > 0 else 0
+
+            costs.append(cost)
+            times.append(time)
+            fuels.append(fuel)
+
+            print(f"{r['scenario']:<22} | ${cost:>13,.0f} | {time:>9.1f}h | "
+                  f"{fuel:>9.1f}t | {speed:>11.1f}kn | {dist:>11.1f}nm")
+
+        print("-" * 100)
+
+        # 统计信息
+        print(f"{'最小值':<22} | ${min(costs):>13,.0f} | {min(times):>9.1f}h | "
+              f"{min(fuels):>9.1f}t |")
+        print(f"{'最大值':<22} | ${max(costs):>13,.0f} | {max(times):>9.1f}h | "
+              f"{max(fuels):>9.1f}t |")
+        print(f"{'均值':<22} | ${np.mean(costs):>13,.0f} | {np.mean(times):>9.1f}h | "
+              f"{np.mean(fuels):>9.1f}t |")
+
+        if max(costs) > 0:
+            cost_var = (max(costs) - min(costs)) / np.mean(costs) * 100
+            time_var = (max(times) - min(times)) / np.mean(times) * 100
+            fuel_var = (max(fuels) - min(fuels)) / np.mean(fuels) * 100
+            print(f"{'波动幅度':<22} | {cost_var:>13.1f}% | {time_var:>9.1f}% | "
+                  f"{fuel_var:>9.1f}% |")
+
+        print("=" * 100)
+
+    # ================================================================
+    #  旧版敏感性分析（保留兼容性，内部调用出发时刻分析）
+    # ================================================================
+    def sensitivity_analysis(self, scenarios: list):
+        """敏感性分析（兼容旧接口，内部转为出发时刻分析）"""
+        print(f"\n{'=' * 80}")
+        print("敏感性分析（出发时刻对比）")
+        print(f"{'=' * 80}")
+
+        departure_hours = [s['start_time_idx'] for s in scenarios]
+        return self.departure_time_analysis(
+            departure_hours=departure_hours,
+            decision_strategy='balanced'
+        )
+
+    # ================================================================
+    #  保存GEBCO栅格
+    # ================================================================
     def save_gebco_grid(self, output_path: str = None):
-        """保存GEBCO双栅格（便于下次快速加载）"""
+        """保存GEBCO双栅格"""
         if self.grid_processor is None:
             print("无GEBCO数据可保存")
             return
@@ -482,6 +644,7 @@ class ShipRouteOptimizationPipeline:
         self.grid_processor.save_grid(output_path)
 
 
+# ==================== 主函数 ====================
 def main():
     """主函数"""
 
@@ -489,9 +652,8 @@ def main():
     WEATHER_NC = "data_stream-oper_stepType-instant.nc"
     WAVE_NC = "data_stream-wave_stepType-instant.nc"
 
-    # GEBCO文件（新格式v2优先，旧格式或tif会自动重建）
-    GEBCO_NPY = "shanghai_singapore_grid.npy"  # 新格式双栅格
-    GEBCO_TIF = "gebco_2025.tif"  # 原始tif（用于重建）
+    GEBCO_NPY = "shanghai_singapore_grid.npy"
+    GEBCO_TIF = "gebco_2025.tif"
 
     # ==================== 选择测试航线 ====================
     print("\n" + "=" * 80)
@@ -530,14 +692,12 @@ def main():
         print("请确保数据文件存在于当前目录")
         return
 
-
-
     # ==================== 选择运行模式 ====================
     print("\n请选择运行模式:")
     print("  1. 单次优化实验 (快速测试INSGA-II)")
-    print("  2. 算法对比实验 (INSGA-II vs NSGA-II)")
+    print("  2. 多算法对比实验 (INSGA-II / NSGA-II / MOEA/D / SPEA2 / MOPSO)")
     print("  3. 完整航程规划 (滚动时域)")
-    print("  4. 敏感性分析 (不同气象场景)")
+    print("  4. 出发时刻敏感性分析 (不同出发时间对比)")
     print("  5. 运行全部实验")
     print("  6. 仅保存/更新GEBCO双栅格")
 
@@ -552,8 +712,39 @@ def main():
         )
 
     elif choice == '2':
-        # 算法对比
-        pipeline.run_algorithm_comparison(start_time_idx=0, n_runs=3)
+        # 多算法对比
+        print("\n请选择对比模式:")
+        print("  1. 全部5种算法对比（推荐，耗时较长）")
+        print("  2. 仅INSGA-II vs NSGA-II（快速）")
+        print("  3. INSGA-II vs MOEA/D vs SPEA2（进化算法对比）")
+        print("  4. 自定义选择")
+
+        comp_choice = input("请输入选项 (1-4，默认1): ").strip() or '1'
+
+        if comp_choice == '1':
+            algorithms = ['INSGA-II', 'NSGA-II', 'MOEA/D', 'SPEA2', 'MOPSO']
+        elif comp_choice == '2':
+            algorithms = ['INSGA-II', 'NSGA-II']
+        elif comp_choice == '3':
+            algorithms = ['INSGA-II', 'MOEA/D', 'SPEA2']
+        else:
+            print("\n可选算法: INSGA-II, NSGA-II, MOEA/D, SPEA2, MOPSO")
+            alg_input = input("请输入算法名称（逗号分隔）: ").strip()
+            algorithms = [a.strip() for a in alg_input.split(',')]
+            valid_algs = ['INSGA-II', 'NSGA-II', 'MOEA/D', 'SPEA2', 'MOPSO']
+            algorithms = [a for a in algorithms if a in valid_algs]
+            if not algorithms:
+                print("未选择有效算法，使用默认全部5种")
+                algorithms = valid_algs
+
+        run_input = input("独立运行次数 (默认3，论文建议≥5): ").strip() or '3'
+        n_runs = int(run_input)
+
+        pipeline.run_algorithm_comparison(
+            start_time_idx=0,
+            n_runs=n_runs,
+            algorithms=algorithms
+        )
 
     elif choice == '3':
         # 完整航程规划
@@ -568,53 +759,87 @@ def main():
 
         pipeline.run_full_voyage_planning(
             decision_strategy=strategy,
-            show_collision_check=True
+            show_collision_check=True,
+            start_time_idx=0
         )
 
     elif choice == '4':
-        # 敏感性分析
-        scenarios = [
-            {'name': '场景1: 秋季常态', 'start_time_idx': 0},
-            {'name': '场景2: 台风季', 'start_time_idx': 100},
-            {'name': '场景3: 冬季东北风', 'start_time_idx': 200},
-        ]
-        pipeline.sensitivity_analysis(scenarios)
+        # ==================== 出发时刻敏感性分析 ====================
+        print("\n请选择出发时刻方案:")
+        print(f"  数据覆盖范围: {pipeline.data_loader.n_times}h "
+              f"(约{pipeline.data_loader.n_times // 24}天)")
+        print("  1. 每隔2天出发 (Day1, Day3, Day5, Day7, Day9, Day11)")
+        print("  2. 每隔3天出发 (Day1, Day4, Day7, Day10, Day13)")
+        print("  3. 前5天每天出发 (Day1~Day5)")
+        print("  4. 自定义出发时刻")
+
+        dep_choice = input("请输入选项 (1-4，默认1): ").strip() or '1'
+
+        if dep_choice == '1':
+            departure_hours = [0, 48, 96, 144, 192, 240]
+        elif dep_choice == '2':
+            departure_hours = [0, 72, 144, 216, 288]
+        elif dep_choice == '3':
+            departure_hours = [0, 24, 48, 72, 96]
+        else:
+            dep_input = input("请输入出发时刻（小时，逗号分隔，如 0,48,96,144）: ").strip()
+            try:
+                departure_hours = [int(x.strip()) for x in dep_input.split(',')]
+            except ValueError:
+                print("输入格式错误，使用默认方案")
+                departure_hours = [0, 48, 96, 144, 192, 240]
+
+        print("\n请选择决策策略:")
+        print("  1. balanced   2. cost_priority   3. time_priority")
+        st_choice = input("请输入选项 (1-3，默认1): ").strip() or '1'
+        st_map = {'1': 'balanced', '2': 'cost_priority', '3': 'time_priority'}
+        strategy = st_map.get(st_choice, 'balanced')
+
+        pipeline.departure_time_analysis(
+            departure_hours=departure_hours,
+            decision_strategy=strategy
+        )
 
     elif choice == '5':
-        # 运行全部
+        # ==================== 运行全部实验 ====================
         print("\n运行完整的论文实验流程...")
 
+        # --- 实验1: 多算法对比（5.2节）---
         print("\n" + "=" * 60)
-        print("[实验1] 算法对比实验")
+        print("[实验1] 多算法对比实验（5种算法 × 3次独立运行）")
         print("=" * 60)
-        pipeline.run_algorithm_comparison(start_time_idx=0, n_runs=3)
+        pipeline.run_algorithm_comparison(
+            start_time_idx=0,
+            n_runs=3,
+            algorithms=['INSGA-II', 'NSGA-II', 'MOEA/D', 'SPEA2', 'MOPSO']
+        )
 
+        # --- 实验2: 不同决策策略的完整航程规划（5.3-5.4节）---
         print("\n" + "=" * 60)
-        print("[实验2] 完整航程规划")
+        print("[实验2] 完整航程规划（三种决策策略）")
         print("=" * 60)
         for strategy in ['balanced', 'cost_priority', 'time_priority']:
             print(f"\n--- 策略: {strategy} ---")
             pipeline.run_full_voyage_planning(
                 decision_strategy=strategy,
-                show_collision_check=True
+                show_collision_check=True,
+                start_time_idx=0
             )
 
+        # --- 实验3: 出发时刻敏感性分析（5.5.2节）---
         print("\n" + "=" * 60)
-        print("[实验3] 敏感性分析")
+        print("[实验3] 出发时刻敏感性分析")
         print("=" * 60)
-        scenarios = [
-            {'name': '场景1: 秋季常态', 'start_time_idx': 0},
-            {'name': '场景2: 台风季', 'start_time_idx': 100},
-            {'name': '场景3: 冬季东北风', 'start_time_idx': 200},
-        ]
-        pipeline.sensitivity_analysis(scenarios)
+        pipeline.departure_time_analysis(
+            departure_hours=[0, 48, 96],
+            decision_strategy='balanced'
+        )
 
         print("\n" + "=" * 60)
         print("所有实验完成！")
         print("=" * 60)
 
     elif choice == '6':
-        # 保存GEBCO栅格
         output_name = input("输出文件名 (默认 shanghai_singapore_grid.npy): ").strip()
         if not output_name:
             output_name = "shanghai_singapore_grid_v2.npy"

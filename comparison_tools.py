@@ -11,9 +11,191 @@ plt.rcParams['font.sans-serif'] = ['SimHei', 'DejaVu Sans']
 plt.rcParams['axes.unicode_minus'] = False
 
 
-# ==================== 标准NSGA-II（修复版）====================
+# ==================== 共享工具函数 ====================
+
+def cdp_dominates(p: Individual, q: Individual) -> bool:
+    """
+    约束支配原则 (Constraint Domination Principle, CDP)
+
+    规则1: 可行解支配不可行解
+    规则2: 两个不可行解，约束违反度小的更优
+    规则3: 两个可行解，按Pareto支配判断（使用raw_objectives）
+
+    可行性阈值: constraint_violation < 1000
+    """
+    FEASIBILITY_THRESHOLD = 1000.0
+
+    p_feasible = p.constraint_violation < FEASIBILITY_THRESHOLD
+    q_feasible = q.constraint_violation < FEASIBILITY_THRESHOLD
+
+    # 规则1
+    if p_feasible and not q_feasible:
+        return True
+    if not p_feasible and q_feasible:
+        return False
+
+    # 规则2
+    if not p_feasible and not q_feasible:
+        return p.constraint_violation < q.constraint_violation
+
+    # 规则3: 都可行，用 raw_objectives 做 Pareto 支配判断
+    better = False
+    for i in range(len(p.raw_objectives)):
+        if p.raw_objectives[i] > q.raw_objectives[i]:
+            return False
+        elif p.raw_objectives[i] < q.raw_objectives[i]:
+            better = True
+    return better
+
+
+def smart_initialize(problem, pop_size, n_segments) -> List[Individual]:
+    """
+    共享的智能初始化策略（与INSGA-II保持一致）
+
+    策略1: 精确直线航行（保证基准解）
+    策略2: 渐进偏航（模拟合理绕行）
+    策略3: 分段引导（前半程微调，后半程回正）
+    策略4: 随机探索（保持多样性）
+    """
+    pop = []
+    base = problem.base_heading
+
+    # === 策略1: 精确直线航行 ===
+    for _ in range(max(5, pop_size // 10)):
+        ind = Individual(n_segments)
+        ind.genes[:] = base
+        ind.genes += np.random.randn(n_segments) * 2
+        ind.genes = ind.genes % 360
+        problem.evaluate(ind)
+        pop.append(ind)
+
+    # === 策略2: 渐进偏航 ===
+    for _ in range(pop_size // 5):
+        ind = Individual(n_segments)
+        phase = np.linspace(0, 2 * np.pi, n_segments)
+        offset = np.random.uniform(10, 30) * np.sin(phase)
+        ind.genes = (base + offset) % 360
+        problem.evaluate(ind)
+        pop.append(ind)
+
+    # === 策略3: 分段引导 ===
+    for _ in range(pop_size // 5):
+        ind = Individual(n_segments)
+        for i in range(n_segments):
+            progress = i / n_segments
+            max_offset = 20 * (1 - progress)
+            ind.genes[i] = (base + np.random.uniform(-max_offset, max_offset)) % 360
+        problem.evaluate(ind)
+        pop.append(ind)
+
+    # === 策略4: 随机探索 ===
+    while len(pop) < pop_size:
+        ind = Individual(n_segments)
+        max_offset = np.random.choice([15, 25, 40])
+        off = np.random.uniform(-max_offset, max_offset, n_segments)
+        off = np.convolve(off, np.ones(3) / 3, mode='same')
+
+        cum = 0
+        for i in range(n_segments):
+            cum += off[i] * 0.3
+            ind.genes[i] = (base + cum) % 360
+
+        problem.evaluate(ind)
+        pop.append(ind)
+
+    # 统计
+    feas = sum(1 for x in pop if x.constraint_violation < 1000)
+    collision_free = sum(1 for x in pop if x.route_info.get('collision_count', 0) == 0)
+    print(f"  智能初始化: 低惩罚解 {feas}/{pop_size}, 无碰撞 {collision_free}")
+
+    return pop[:pop_size]
+
+
+def extract_pareto_front_cdp(population: List[Individual]) -> List[Individual]:
+    """使用CDP从种群中提取非支配解"""
+    pf = []
+    for p in population:
+        dominated = False
+        for q in population:
+            if q is not p and cdp_dominates(q, p):
+                dominated = True
+                break
+        if not dominated:
+            pf.append(p)
+    return pf
+
+
+def crowding_distance_raw(front: List[Individual]):
+    """基于raw_objectives计算拥挤度距离"""
+    if not front:
+        return
+    n_obj = 2
+    for ind in front:
+        ind.crowding_distance = 0.0
+
+    for m in range(n_obj):
+        front.sort(key=lambda x: x.raw_objectives[m])
+        obj_range = front[-1].raw_objectives[m] - front[0].raw_objectives[m]
+        if obj_range == 0:
+            continue
+        front[0].crowding_distance = float('inf')
+        front[-1].crowding_distance = float('inf')
+        for i in range(1, len(front) - 1):
+            front[i].crowding_distance += (
+                    (front[i + 1].raw_objectives[m] - front[i - 1].raw_objectives[m]) / obj_range
+            )
+
+
+def record_history(history: dict, fronts: list, population: list):
+    """统一的历史记录方法（使用raw_objectives）"""
+    FEASIBILITY_THRESHOLD = 1000.0
+
+    # 从第一前沿中找可行解
+    feas = [x for x in fronts[0] if x.constraint_violation < FEASIBILITY_THRESHOLD]
+
+    if feas:
+        best_cost = min(x.raw_objectives[0] for x in feas)
+        best_time = min(x.raw_objectives[1] for x in feas)
+    elif fronts[0]:
+        # 无可行解，用惩罚最小的
+        best_ind = min(fronts[0], key=lambda x: x.constraint_violation)
+        best_cost = best_ind.raw_objectives[0]
+        best_time = best_ind.raw_objectives[1]
+    else:
+        best_cost = float('inf')
+        best_time = float('inf')
+
+    history['best_cost'].append(best_cost)
+    history['best_time'].append(best_time)
+    history['pareto_fronts'].append(copy.deepcopy(fronts[0] if fronts[0] else []))
+
+    return best_cost, best_time
+
+
+def smooth_mutation(ind: Individual, n_segments: int, pm: float, max_turn_angle: float = 45.0):
+    """带平滑处理的变异操作（共享）"""
+    for i in range(n_segments):
+        if np.random.rand() < pm:
+            if i == 0 or i == n_segments - 1:
+                delta = np.random.randn() * 10
+            else:
+                delta = np.random.randn() * 15
+            ind.genes[i] = (ind.genes[i] + delta) % 360
+
+    # 平滑处理：限制相邻航向差
+    for i in range(1, n_segments):
+        diff = ind.genes[i] - ind.genes[i - 1]
+        if diff > 180:
+            diff -= 360
+        elif diff < -180:
+            diff += 360
+        if abs(diff) > max_turn_angle:
+            ind.genes[i] = (ind.genes[i - 1] + np.sign(diff) * max_turn_angle) % 360
+
+
+# ==================== 标准NSGA-II（CDP修复版）====================
 class StandardNSGAII:
-    """标准NSGA-II算法（修复版 - 使用传统Pareto支配）"""
+    """标准NSGA-II算法（CDP修复版 - 使用raw_objectives + 约束支配原则）"""
 
     def __init__(self, problem, opt_config=None):
         self.problem = problem
@@ -22,58 +204,23 @@ class StandardNSGAII:
         self.best_solutions = []
 
     def initialize_population(self):
-        """初始化种群"""
-        population = []
-        base_heading = self.problem.base_heading
-
-        for _ in range(self.config.pop_size):
-            ind = Individual(self.config.n_segments)
-
-            offsets = np.random.uniform(-30, 30, self.config.n_segments)
-            ind.genes = (base_heading + offsets) % 360
-
-            self.problem.evaluate(ind)
-            population.append(ind)
-
-        return population
-
-    def _traditional_dominates(self, p: Individual, q: Individual) -> bool:
-        """
-        【修复核心】传统Pareto支配判断
-
-        使用 objectives（含惩罚）而非 raw_objectives，
-        确保与INSGA-II在最终结果上可比。
-
-        但排序逻辑是纯Pareto支配，不使用ε约束。
-        """
-        # 使用objectives进行比较（与INSGA-II的最终结果对齐）
-        p_objs = p.objectives
-        q_objs = q.objectives
-
-        better = False
-        for i in range(len(p_objs)):
-            if p_objs[i] > q_objs[i]:
-                return False  # p在某个目标上更差
-            elif p_objs[i] < q_objs[i]:
-                better = True  # p在某个目标上更好
-
-        return better  # p支配q当且仅当：至少一个更好，其他不差
+        """使用共享智能初始化"""
+        print("  [标准NSGA-II] 智能初始化...")
+        return smart_initialize(self.problem, self.config.pop_size, self.config.n_segments)
 
     def fast_non_dominated_sort(self, population):
-        """快速非支配排序（使用传统Pareto支配）"""
+        """快速非支配排序（基于CDP）"""
         fronts = [[]]
-
         for p in population:
             p.domination_count = 0
             p.dominated_solutions = []
-
             for q in population:
-                # 【修复】使用传统支配判断
-                if self._traditional_dominates(p, q):
+                if p is q:
+                    continue
+                if cdp_dominates(p, q):
                     p.dominated_solutions.append(q)
-                elif self._traditional_dominates(q, p):
+                elif cdp_dominates(q, p):
                     p.domination_count += 1
-
             if p.domination_count == 0:
                 p.rank = 1
                 fronts[0].append(p)
@@ -93,31 +240,11 @@ class StandardNSGAII:
         return fronts[:-1]
 
     def crowding_distance_assignment(self, front):
-        """拥挤度距离计算"""
-        if len(front) == 0:
-            return
-
-        n_obj = len(front[0].objectives)
-        for ind in front:
-            ind.crowding_distance = 0.0
-
-        for m in range(n_obj):
-            front.sort(key=lambda x: x.objectives[m])
-
-            obj_range = front[-1].objectives[m] - front[0].objectives[m]
-            if obj_range == 0:
-                continue
-
-            front[0].crowding_distance = float('inf')
-            front[-1].crowding_distance = float('inf')
-
-            for i in range(1, len(front) - 1):
-                front[i].crowding_distance += (
-                        (front[i + 1].objectives[m] - front[i - 1].objectives[m]) / obj_range
-                )
+        """拥挤度距离计算（基于raw_objectives）"""
+        crowding_distance_raw(front)
 
     def tournament_selection(self, population):
-        """标准锦标赛选择"""
+        """锦标赛选择"""
         tournament_size = 2
         selected = np.random.choice(population, tournament_size, replace=False)
         selected = sorted(selected, key=lambda x: (x.rank, -x.crowding_distance))
@@ -140,7 +267,6 @@ class StandardNSGAII:
                                          (1 - beta) * parent2.genes[i])
                 child2.genes[i] = 0.5 * ((1 - beta) * parent1.genes[i] +
                                          (1 + beta) * parent2.genes[i])
-
                 child1.genes[i] = child1.genes[i] % 360
                 child2.genes[i] = child2.genes[i] % 360
             else:
@@ -150,16 +276,12 @@ class StandardNSGAII:
         return child1, child2
 
     def polynomial_mutation(self, individual):
-        """多项式变异"""
-        for i in range(self.config.n_segments):
-            if np.random.rand() < self.config.pm:
-                delta = np.random.uniform(-30, 30)
-                individual.genes[i] = (individual.genes[i] + delta) % 360
+        """带平滑的多项式变异"""
+        smooth_mutation(individual, self.config.n_segments, self.config.pm)
 
     def standard_elitism(self, fronts):
         """标准精英保留策略"""
         next_population = []
-
         for front in fronts:
             if len(next_population) + len(front) <= self.config.pop_size:
                 next_population.extend(front)
@@ -169,11 +291,10 @@ class StandardNSGAII:
                 n_needed = self.config.pop_size - len(next_population)
                 next_population.extend(front[:n_needed])
                 break
-
         return next_population
 
     def evolve(self):
-        """标准NSGA-II主循环"""
+        """标准NSGA-II主循环（CDP版）"""
         self.population = self.initialize_population()
 
         history = {
@@ -184,7 +305,6 @@ class StandardNSGAII:
 
         for gen in range(self.config.max_gen):
             fronts = self.fast_non_dominated_sort(self.population)
-
             for front in fronts:
                 self.crowding_distance_assignment(front)
 
@@ -201,98 +321,649 @@ class StandardNSGAII:
 
                 self.polynomial_mutation(child1)
                 self.polynomial_mutation(child2)
-
                 self.problem.evaluate(child1)
                 self.problem.evaluate(child2)
-
                 offspring.extend([child1, child2])
 
             combined = self.population + offspring[:self.config.pop_size]
             fronts = self.fast_non_dominated_sort(combined)
-
             self.population = self.standard_elitism(fronts)
 
-            if fronts[0]:
-                best_cost = min(ind.objectives[0] for ind in fronts[0])
-                best_time = min(ind.objectives[1] for ind in fronts[0])
-                history['best_cost'].append(best_cost)
-                history['best_time'].append(best_time)
-                history['pareto_fronts'].append(copy.deepcopy(fronts[0]))
+            # 记录历史（使用raw_objectives）
+            fronts_for_record = self.fast_non_dominated_sort(self.population)
+            best_cost, best_time = record_history(history, fronts_for_record, self.population)
 
             if (gen + 1) % 20 == 0:
-                print(f"[标准NSGA-II] Generation {gen + 1}/{self.config.max_gen} - "
-                      f"Front Size: {len(fronts[0])} - "
-                      f"Best Cost: {best_cost:.2f} - Best Time: {best_time:.2f}")
+                feas = sum(1 for x in fronts_for_record[0] if x.constraint_violation < 1000)
+                print(f"[标准NSGA-II] Gen {gen + 1}/{self.config.max_gen} - "
+                      f"Front: {len(fronts_for_record[0])} | Feas: {feas} | "
+                      f"Cost: {best_cost:.0f} | Time: {best_time:.1f}h")
 
         fronts = self.fast_non_dominated_sort(self.population)
-        self.best_solutions = fronts[0]
+        # 优先返回可行解
+        feasible = [x for x in fronts[0] if x.constraint_violation < 1000]
+        if feasible:
+            self.best_solutions = feasible
+        else:
+            self.best_solutions = sorted(fronts[0], key=lambda x: x.constraint_violation)[:10]
+            print("  ⚠ [标准NSGA-II] 未找到完全可行解")
 
+        print(f"[标准NSGA-II] 完成, Pareto前沿: {len(self.best_solutions)}")
         return history
 
 
-# ==================== 性能指标计算（修复版） ====================
+# ==================== MOEA/D算法（CDP修复版）====================
+class MOEAD:
+    """
+    MOEA/D - 基于分解的多目标进化算法（CDP修复版）
+    """
+
+    def __init__(self, problem, opt_config=None):
+        self.problem = problem
+        self.config = opt_config if opt_config else config
+        self.population = []
+        self.best_solutions = []
+
+        self.n_neighbors = 20
+        self.delta = 0.9
+        self.n_replace = 2
+        self.decomposition = 'tchebycheff'
+
+        self.weights = None
+        self.neighbors = None
+        self.z_ideal = None
+
+    def _generate_weight_vectors(self, n_weights):
+        weights = []
+        for i in range(n_weights):
+            w1 = i / max(n_weights - 1, 1)
+            w2 = 1.0 - w1
+            weights.append([w1, w2])
+        return np.array(weights)
+
+    def _compute_neighbors(self):
+        n = len(self.weights)
+        distances = cdist(self.weights, self.weights, 'euclidean')
+        self.neighbors = np.zeros((n, self.n_neighbors), dtype=int)
+        for i in range(n):
+            self.neighbors[i] = np.argsort(distances[i])[:self.n_neighbors]
+
+    def _tchebycheff(self, ind, weight):
+        """切比雪夫分解函数 - 使用raw_objectives"""
+        objs = np.array(ind.raw_objectives)
+        # 对不可行解施加额外惩罚
+        penalty = max(0, ind.constraint_violation - 1000) * 0.01
+        return np.max(weight * np.abs(objs - self.z_ideal)) + penalty
+
+    def _get_subproblem_value(self, ind, weight):
+        return self._tchebycheff(ind, weight)
+
+    def _update_ideal_point(self, ind):
+        """更新理想点 - 只用可行解更新，或者用raw_objectives"""
+        for j in range(2):
+            if ind.raw_objectives[j] < self.z_ideal[j]:
+                # 只有约束违反度较小时才更新理想点
+                if ind.constraint_violation < 5000:
+                    self.z_ideal[j] = ind.raw_objectives[j]
+
+    def initialize_population(self):
+        """使用共享智能初始化"""
+        print("  [MOEA/D] 智能初始化...")
+        return smart_initialize(self.problem, self.config.pop_size, self.config.n_segments)
+
+    def _differential_evolution_operator(self, ind, parent1, parent2):
+        """差分进化算子 + 平滑变异"""
+        child = Individual(self.config.n_segments)
+        F = 0.5
+        CR = 0.9
+        j_rand = np.random.randint(0, self.config.n_segments)
+
+        for j in range(self.config.n_segments):
+            if np.random.rand() < CR or j == j_rand:
+                child.genes[j] = (ind.genes[j] +
+                                  F * (parent1.genes[j] - parent2.genes[j])) % 360
+            else:
+                child.genes[j] = ind.genes[j]
+
+        # 使用共享的平滑变异
+        smooth_mutation(child, self.config.n_segments, self.config.pm)
+        return child
+
+    def evolve(self):
+        """MOEA/D主循环（CDP版）"""
+        print(f"[MOEA/D] 初始化 (种群={self.config.pop_size}, "
+              f"邻域={self.n_neighbors}, 分解={self.decomposition})")
+
+        self.weights = self._generate_weight_vectors(self.config.pop_size)
+        self.n_neighbors = min(self.n_neighbors, self.config.pop_size)
+        self._compute_neighbors()
+
+        self.population = self.initialize_population()
+
+        # 初始化理想点 - 使用raw_objectives
+        self.z_ideal = np.array([
+            min(ind.raw_objectives[0] for ind in self.population),
+            min(ind.raw_objectives[1] for ind in self.population)
+        ])
+
+        history = {
+            'best_cost': [],
+            'best_time': [],
+            'pareto_fronts': [],
+        }
+
+        for gen in range(self.config.max_gen):
+            for i in range(self.config.pop_size):
+                if np.random.rand() < self.delta:
+                    mating_pool = self.neighbors[i]
+                else:
+                    mating_pool = np.arange(self.config.pop_size)
+
+                parents_idx = np.random.choice(mating_pool, 2, replace=False)
+                parent1 = self.population[parents_idx[0]]
+                parent2 = self.population[parents_idx[1]]
+
+                child = self._differential_evolution_operator(
+                    self.population[i], parent1, parent2)
+                self.problem.evaluate(child)
+
+                self._update_ideal_point(child)
+
+                replace_count = 0
+                perm = np.random.permutation(len(mating_pool))
+                for idx in perm:
+                    j = mating_pool[idx]
+                    child_val = self._get_subproblem_value(child, self.weights[j])
+                    current_val = self._get_subproblem_value(
+                        self.population[j], self.weights[j])
+
+                    if child_val < current_val:
+                        self.population[j] = copy.deepcopy(child)
+                        replace_count += 1
+
+                    if replace_count >= self.n_replace:
+                        break
+
+            # 提取当前非支配前沿（CDP）
+            pf = extract_pareto_front_cdp(self.population)
+
+            # 记录历史
+            feas = [x for x in pf if x.constraint_violation < 1000]
+            if feas:
+                best_cost = min(x.raw_objectives[0] for x in feas)
+                best_time = min(x.raw_objectives[1] for x in feas)
+            elif pf:
+                best_ind = min(pf, key=lambda x: x.constraint_violation)
+                best_cost = best_ind.raw_objectives[0]
+                best_time = best_ind.raw_objectives[1]
+            else:
+                best_cost = float('inf')
+                best_time = float('inf')
+
+            history['best_cost'].append(best_cost)
+            history['best_time'].append(best_time)
+            history['pareto_fronts'].append(copy.deepcopy(pf))
+
+            if (gen + 1) % 20 == 0:
+                n_feas = len(feas) if feas else 0
+                print(f"[MOEA/D] Gen {gen + 1}/{self.config.max_gen} - "
+                      f"PF: {len(pf)} | Feas: {n_feas} | "
+                      f"Cost: {best_cost:.0f} | Time: {best_time:.1f}h")
+
+        self.best_solutions = extract_pareto_front_cdp(self.population)
+        # 优先可行解
+        feasible = [x for x in self.best_solutions if x.constraint_violation < 1000]
+        if feasible:
+            self.best_solutions = feasible
+        else:
+            self.best_solutions = sorted(self.best_solutions,
+                                         key=lambda x: x.constraint_violation)[:10]
+
+        print(f"[MOEA/D] 完成, Pareto前沿: {len(self.best_solutions)}")
+        return history
+
+
+# ==================== SPEA2算法（CDP修复版）====================
+class SPEA2:
+    """
+    SPEA2 - 改进的强度Pareto进化算法（CDP修复版）
+    """
+
+    def __init__(self, problem, opt_config=None):
+        self.problem = problem
+        self.config = opt_config if opt_config else config
+        self.population = []
+        self.archive = []
+        self.archive_size = self.config.pop_size
+        self.best_solutions = []
+
+    def initialize_population(self):
+        """使用共享智能初始化"""
+        print("  [SPEA2] 智能初始化...")
+        return smart_initialize(self.problem, self.config.pop_size, self.config.n_segments)
+
+    def _compute_fitness(self, combined):
+        """
+        计算SPEA2适应度值（CDP版）
+
+        改进：对不可行解增加额外的强度惩罚
+        """
+        n = len(combined)
+        FEASIBILITY_THRESHOLD = 1000.0
+
+        # 1. 强度值（使用CDP支配）
+        strength = np.zeros(n)
+        for i in range(n):
+            for j in range(n):
+                if i != j and cdp_dominates(combined[i], combined[j]):
+                    strength[i] += 1
+
+        # 2. 原始适应度
+        raw_fitness = np.zeros(n)
+        for i in range(n):
+            for j in range(n):
+                if i != j and cdp_dominates(combined[j], combined[i]):
+                    raw_fitness[i] += strength[j]
+
+        # 3. 密度估计（基于raw_objectives）
+        if n <= 1:
+            for i, ind in enumerate(combined):
+                ind.crowding_distance = -(raw_fitness[i])
+            return raw_fitness
+
+        objs = np.array([ind.raw_objectives for ind in combined])
+        obj_min = objs.min(axis=0)
+        obj_max = objs.max(axis=0)
+        obj_range = obj_max - obj_min
+        obj_range[obj_range == 0] = 1.0
+        objs_norm = (objs - obj_min) / obj_range
+
+        dist_matrix = cdist(objs_norm, objs_norm, 'euclidean')
+        k = int(np.sqrt(n))
+        k = max(k, 1)
+
+        density = np.zeros(n)
+        for i in range(n):
+            sorted_dists = np.sort(dist_matrix[i])
+            sigma_k = sorted_dists[min(k, n - 1)]
+            density[i] = 1.0 / (sigma_k + 2.0)
+
+        # 4. 最终适应度
+        fitness = raw_fitness + density
+
+        for i, ind in enumerate(combined):
+            ind.crowding_distance = -fitness[i]
+            ind.rank = int(raw_fitness[i])
+
+        return fitness
+
+    def _environmental_selection(self, combined, fitness):
+        """SPEA2环境选择"""
+        n = len(combined)
+
+        non_dominated_idx = [i for i in range(n) if fitness[i] < 1.0]
+        dominated_idx = [i for i in range(n) if fitness[i] >= 1.0]
+
+        if len(non_dominated_idx) == self.archive_size:
+            return [copy.deepcopy(combined[i]) for i in non_dominated_idx]
+
+        elif len(non_dominated_idx) < self.archive_size:
+            archive = [copy.deepcopy(combined[i]) for i in non_dominated_idx]
+            dominated_sorted = sorted(dominated_idx, key=lambda i: fitness[i])
+            for i in dominated_sorted:
+                if len(archive) >= self.archive_size:
+                    break
+                archive.append(copy.deepcopy(combined[i]))
+            return archive
+
+        else:
+            remaining = list(non_dominated_idx)
+            while len(remaining) > self.archive_size:
+                current_objs = np.array([combined[i].raw_objectives for i in remaining])
+                c_min = current_objs.min(axis=0)
+                c_max = current_objs.max(axis=0)
+                c_range = c_max - c_min
+                c_range[c_range == 0] = 1.0
+                c_norm = (current_objs - c_min) / c_range
+
+                dist_mat = cdist(c_norm, c_norm, 'euclidean')
+                np.fill_diagonal(dist_mat, np.inf)
+
+                min_dists = np.min(dist_mat, axis=1)
+                remove_idx = np.argmin(min_dists)
+                remaining.pop(remove_idx)
+
+            return [copy.deepcopy(combined[i]) for i in remaining]
+
+    def _binary_tournament(self, population):
+        i, j = np.random.choice(len(population), 2, replace=False)
+        if population[i].crowding_distance > population[j].crowding_distance:
+            return population[i]
+        else:
+            return population[j]
+
+    def _sbx_crossover(self, parent1, parent2, eta=15):
+        child1 = Individual(self.config.n_segments)
+        child2 = Individual(self.config.n_segments)
+
+        for i in range(self.config.n_segments):
+            if np.random.rand() <= 0.5:
+                u = np.random.rand()
+                if u <= 0.5:
+                    beta = (2 * u) ** (1 / (eta + 1))
+                else:
+                    beta = (1 / (2 * (1 - u))) ** (1 / (eta + 1))
+
+                child1.genes[i] = 0.5 * ((1 + beta) * parent1.genes[i] +
+                                         (1 - beta) * parent2.genes[i])
+                child2.genes[i] = 0.5 * ((1 - beta) * parent1.genes[i] +
+                                         (1 + beta) * parent2.genes[i])
+                child1.genes[i] = child1.genes[i] % 360
+                child2.genes[i] = child2.genes[i] % 360
+            else:
+                child1.genes[i] = parent1.genes[i]
+                child2.genes[i] = parent2.genes[i]
+
+        return child1, child2
+
+    def _polynomial_mutation(self, individual):
+        """带平滑的变异"""
+        smooth_mutation(individual, self.config.n_segments, self.config.pm)
+
+    def evolve(self):
+        """SPEA2主循环（CDP版）"""
+        print(f"[SPEA2] 初始化 (种群={self.config.pop_size}, "
+              f"存档={self.archive_size})")
+
+        self.population = self.initialize_population()
+        self.archive = []
+
+        history = {
+            'best_cost': [],
+            'best_time': [],
+            'pareto_fronts': [],
+        }
+
+        for gen in range(self.config.max_gen):
+            combined = self.population + self.archive
+            fitness = self._compute_fitness(combined)
+            self.archive = self._environmental_selection(combined, fitness)
+            self._compute_fitness(self.archive)
+
+            new_population = []
+            while len(new_population) < self.config.pop_size:
+                parent1 = self._binary_tournament(self.archive)
+                parent2 = self._binary_tournament(self.archive)
+
+                if np.random.rand() < self.config.pc:
+                    child1, child2 = self._sbx_crossover(parent1, parent2)
+                else:
+                    child1 = copy.deepcopy(parent1)
+                    child2 = copy.deepcopy(parent2)
+
+                self._polynomial_mutation(child1)
+                self._polynomial_mutation(child2)
+                self.problem.evaluate(child1)
+                self.problem.evaluate(child2)
+                new_population.extend([child1, child2])
+
+            self.population = new_population[:self.config.pop_size]
+
+            # 记录历史（CDP + raw_objectives）
+            pf = extract_pareto_front_cdp(self.archive)
+            feas = [x for x in pf if x.constraint_violation < 1000]
+
+            if feas:
+                best_cost = min(ind.raw_objectives[0] for ind in feas)
+                best_time = min(ind.raw_objectives[1] for ind in feas)
+            elif pf:
+                best_ind = min(pf, key=lambda x: x.constraint_violation)
+                best_cost = best_ind.raw_objectives[0]
+                best_time = best_ind.raw_objectives[1]
+            else:
+                best_cost = min(ind.raw_objectives[0] for ind in self.archive)
+                best_time = min(ind.raw_objectives[1] for ind in self.archive)
+
+            history['best_cost'].append(best_cost)
+            history['best_time'].append(best_time)
+            history['pareto_fronts'].append(copy.deepcopy(pf if pf else self.archive))
+
+            if (gen + 1) % 20 == 0:
+                n_feas = len(feas) if feas else 0
+                print(f"[SPEA2] Gen {gen + 1}/{self.config.max_gen} - "
+                      f"Archive: {len(self.archive)} | PF: {len(pf)} | Feas: {n_feas} | "
+                      f"Cost: {best_cost:.0f} | Time: {best_time:.1f}h")
+
+        self.best_solutions = extract_pareto_front_cdp(self.archive)
+        feasible = [x for x in self.best_solutions if x.constraint_violation < 1000]
+        if feasible:
+            self.best_solutions = feasible
+        elif self.best_solutions:
+            self.best_solutions = sorted(self.best_solutions,
+                                         key=lambda x: x.constraint_violation)[:10]
+        else:
+            self.best_solutions = self.archive
+
+        print(f"[SPEA2] 完成, Pareto前沿: {len(self.best_solutions)}")
+        return history
+
+
+# ==================== MOPSO算法（CDP修复版）====================
+class MOPSO:
+    """
+    MOPSO - 多目标粒子群优化算法（CDP修复版）
+    """
+
+    def __init__(self, problem, opt_config=None):
+        self.problem = problem
+        self.config = opt_config if opt_config else config
+        self.best_solutions = []
+
+        self.w_max = 0.9
+        self.w_min = 0.4
+        self.c1 = 1.5
+        self.c2 = 1.5
+        self.v_max = 30.0
+        self.archive_size = self.config.pop_size
+        self.n_grids = 10
+
+    def _update_archive(self, archive, new_particles):
+        """更新外部存档（CDP版）"""
+        candidates = archive + new_particles
+
+        non_dominated = []
+        for i, p in enumerate(candidates):
+            dominated = False
+            for j, q in enumerate(candidates):
+                if i != j and cdp_dominates(q, p):
+                    dominated = True
+                    break
+            if not dominated:
+                non_dominated.append(p)
+
+        if len(non_dominated) > self.archive_size:
+            self._compute_crowding(non_dominated)
+            non_dominated.sort(key=lambda x: x.crowding_distance, reverse=True)
+            non_dominated = non_dominated[:self.archive_size]
+
+        return non_dominated
+
+    def _compute_crowding(self, population):
+        """拥挤度距离（基于raw_objectives）"""
+        crowding_distance_raw(population)
+
+    def _select_leader(self, archive):
+        if len(archive) == 0:
+            return None
+
+        self._compute_crowding(archive)
+
+        distances = np.array([ind.crowding_distance for ind in archive])
+        distances = np.where(np.isinf(distances), 1e6, distances)
+        distances = np.maximum(distances, 1e-10)
+
+        probabilities = distances / distances.sum()
+        idx = np.random.choice(len(archive), p=probabilities)
+        return archive[idx]
+
+    def evolve(self):
+        """MOPSO主循环（CDP版）"""
+        print(f"[MOPSO] 初始化 (种群={self.config.pop_size}, "
+              f"w=[{self.w_min}, {self.w_max}], c1={self.c1}, c2={self.c2})")
+
+        n_pop = self.config.pop_size
+        n_vars = self.config.n_segments
+
+        # 使用共享智能初始化
+        print("  [MOPSO] 智能初始化...")
+        particles = smart_initialize(self.problem, n_pop, n_vars)
+
+        velocities = np.zeros((n_pop, n_vars))
+        pbest = []
+        for i in range(n_pop):
+            pbest.append(copy.deepcopy(particles[i]))
+            velocities[i] = np.random.uniform(-self.v_max / 2, self.v_max / 2, n_vars)
+
+        archive = self._update_archive([], particles)
+
+        history = {
+            'best_cost': [],
+            'best_time': [],
+            'pareto_fronts': [],
+        }
+
+        for gen in range(self.config.max_gen):
+            w = self.w_max - (self.w_max - self.w_min) * gen / self.config.max_gen
+
+            for i in range(n_pop):
+                leader = self._select_leader(archive)
+                if leader is None:
+                    leader = pbest[i]
+
+                r1 = np.random.rand(n_vars)
+                r2 = np.random.rand(n_vars)
+
+                velocities[i] = (w * velocities[i] +
+                                 self.c1 * r1 * self._angle_diff(
+                            pbest[i].genes, particles[i].genes) +
+                                 self.c2 * r2 * self._angle_diff(
+                            leader.genes, particles[i].genes))
+
+                velocities[i] = np.clip(velocities[i], -self.v_max, self.v_max)
+                particles[i].genes = (particles[i].genes + velocities[i]) % 360
+
+                # 变异（带平滑）
+                mutation_rate = self.config.pm * (1 - gen / self.config.max_gen)
+                smooth_mutation(particles[i], n_vars, mutation_rate)
+
+                self.problem.evaluate(particles[i])
+
+                # 更新个体最优（CDP）
+                if cdp_dominates(particles[i], pbest[i]):
+                    pbest[i] = copy.deepcopy(particles[i])
+                elif not cdp_dominates(pbest[i], particles[i]):
+                    if np.random.rand() < 0.5:
+                        pbest[i] = copy.deepcopy(particles[i])
+
+            archive = self._update_archive(archive, particles)
+
+            # 记录历史（raw_objectives）
+            feas = [x for x in archive if x.constraint_violation < 1000]
+            if feas:
+                best_cost = min(ind.raw_objectives[0] for ind in feas)
+                best_time = min(ind.raw_objectives[1] for ind in feas)
+            elif archive:
+                best_ind = min(archive, key=lambda x: x.constraint_violation)
+                best_cost = best_ind.raw_objectives[0]
+                best_time = best_ind.raw_objectives[1]
+            else:
+                best_cost = min(ind.raw_objectives[0] for ind in particles)
+                best_time = min(ind.raw_objectives[1] for ind in particles)
+
+            history['best_cost'].append(best_cost)
+            history['best_time'].append(best_time)
+            history['pareto_fronts'].append(copy.deepcopy(archive))
+
+            if (gen + 1) % 20 == 0:
+                n_feas = len(feas) if feas else 0
+                print(f"[MOPSO] Gen {gen + 1}/{self.config.max_gen} - "
+                      f"Archive: {len(archive)} | Feas: {n_feas} | "
+                      f"Cost: {best_cost:.0f} | Time: {best_time:.1f}h")
+
+        # 最终结果
+        feasible = [x for x in archive if x.constraint_violation < 1000]
+        if feasible:
+            self.best_solutions = feasible
+        elif archive:
+            self.best_solutions = sorted(archive, key=lambda x: x.constraint_violation)[:10]
+        else:
+            self.best_solutions = particles
+
+        print(f"[MOPSO] 完成, Pareto前沿: {len(self.best_solutions)}")
+        return history
+
+    def _angle_diff(self, a, b):
+        diff = a - b
+        diff = np.where(diff > 180, diff - 360, diff)
+        diff = np.where(diff < -180, diff + 360, diff)
+        return diff
+
+
+# ==================== 性能指标计算（修复版）====================
 class PerformanceMetrics:
-    """多目标优化性能指标（修复版 - 归一化处理）"""
+    """多目标优化性能指标（修复版 - 统一使用raw_objectives）"""
 
     @staticmethod
     def _normalize_objectives(objs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        obj_min = np.min(objs, axis=0)
-        obj_max = np.max(objs, axis=0)
-
-        # 避免除零
+        obj_min = objs.min(axis=0)
+        obj_max = objs.max(axis=0)
         obj_range = obj_max - obj_min
         obj_range[obj_range == 0] = 1.0
-
-        normalized = (objs - obj_min) / obj_range
-        return normalized, obj_min, obj_max
+        return (objs - obj_min) / obj_range, obj_min, obj_max
 
     @staticmethod
     def calculate_igd(pareto_front: List, reference_front: List) -> float:
         if len(pareto_front) == 0 or len(reference_front) == 0:
             return float('inf')
 
-        pf_objs = np.array([ind.objectives for ind in pareto_front])
-        ref_objs = np.array([ind.objectives for ind in reference_front])
+        pf_objs = np.array([ind.raw_objectives for ind in pareto_front])
+        rf_objs = np.array([ind.raw_objectives for ind in reference_front])
 
-        # 合并后归一化
-        all_objs = np.vstack([pf_objs, ref_objs])
+        all_objs = np.vstack([pf_objs, rf_objs])
         all_norm, _, _ = PerformanceMetrics._normalize_objectives(all_objs)
 
         pf_norm = all_norm[:len(pf_objs)]
-        ref_norm = all_norm[len(pf_objs):]
+        rf_norm = all_norm[len(pf_objs):]
 
-        distances = cdist(ref_norm, pf_norm, metric='euclidean')
+        distances = cdist(rf_norm, pf_norm, 'euclidean')
         min_distances = np.min(distances, axis=1)
 
-        igd = np.mean(min_distances)
-        return igd
+        return np.mean(min_distances)
 
     @staticmethod
     def calculate_spacing(pareto_front: List) -> float:
         if len(pareto_front) < 2:
-            print(f"  [Spacing警告] Pareto前沿只有{len(pareto_front)}个解，返回0")
+            return float('inf')
+
+        objs = np.array([ind.raw_objectives for ind in pareto_front])
+        objs_norm, _, _ = PerformanceMetrics._normalize_objectives(objs)
+
+        sorted_idx = np.argsort(objs_norm[:, 0])
+        sorted_objs = objs_norm[sorted_idx]
+
+        consecutive_distances = []
+        for i in range(len(sorted_objs) - 1):
+            d = np.linalg.norm(sorted_objs[i + 1] - sorted_objs[i])
+            consecutive_distances.append(d)
+
+        if len(consecutive_distances) == 0:
             return 0.0
 
-        objs = np.array([ind.objectives for ind in pareto_front])
-
-        # 【修复核心】归一化目标值
-        objs_norm, obj_min, obj_max = PerformanceMetrics._normalize_objectives(objs)
-
-        # 打印调试信息
-        print(f"  [Spacing调试] 前沿规模={len(pareto_front)}, "
-              f"成本范围=[{obj_min[0]:.1f}, {obj_max[0]:.1f}], "
-              f"时间范围=[{obj_min[1]:.2f}, {obj_max[1]:.2f}]")
-
-        # 计算归一化空间中的距离
-        distances = cdist(objs_norm, objs_norm, metric='euclidean')
-        np.fill_diagonal(distances, np.inf)
-        min_distances = np.min(distances, axis=1)
-
-        mean_dist = np.mean(min_distances)
-        spacing = np.sqrt(np.mean((min_distances - mean_dist) ** 2))
-
-        print(f"  [Spacing调试] 平均最近距离={mean_dist:.4f}, Spacing={spacing:.4f}")
-
+        d_mean = np.mean(consecutive_distances)
+        spacing = np.sqrt(
+            sum((d - d_mean) ** 2 for d in consecutive_distances) /
+            max(len(consecutive_distances), 1)
+        )
         return spacing
 
     @staticmethod
@@ -300,68 +971,55 @@ class PerformanceMetrics:
         if len(pareto_front) < 2:
             return float('inf')
 
-        objs = np.array([ind.objectives for ind in pareto_front])
+        objs = np.array([ind.raw_objectives for ind in pareto_front])
         objs_norm, _, _ = PerformanceMetrics._normalize_objectives(objs)
 
-        # 按第一个目标排序
         sorted_idx = np.argsort(objs_norm[:, 0])
         sorted_objs = objs_norm[sorted_idx]
 
-        # 计算连续解之间的距离
         consecutive_distances = []
         for i in range(len(sorted_objs) - 1):
             d = np.linalg.norm(sorted_objs[i + 1] - sorted_objs[i])
             consecutive_distances.append(d)
 
-        if not consecutive_distances:
+        if len(consecutive_distances) == 0:
             return float('inf')
 
         d_mean = np.mean(consecutive_distances)
+        d_f = np.linalg.norm(sorted_objs[0] - np.array([0, 0]))
+        d_l = np.linalg.norm(sorted_objs[-1] - np.array([1, 1]))
 
-        # 计算极端解到理想点的距离
-        d_f = np.linalg.norm(sorted_objs[0] - np.array([0, 0]))  # 到原点
-        d_l = np.linalg.norm(sorted_objs[-1] - np.array([1, 1]))  # 到(1,1)
-
-        # Spread公式
         numerator = d_f + d_l + sum(abs(d - d_mean) for d in consecutive_distances)
         denominator = d_f + d_l + len(consecutive_distances) * d_mean
 
         if denominator == 0:
             return float('inf')
 
-        spread = numerator / denominator
-        return spread
+        return numerator / denominator
 
     @staticmethod
     def calculate_hypervolume(pareto_front: List, reference_point: List = None) -> float:
-        """计算Hypervolume（修复版 - 自动确定参考点）"""
+        """计算Hypervolume（统一参考点版）"""
         if len(pareto_front) == 0:
             return 0.0
 
-        objs = np.array([ind.objectives for ind in pareto_front])
+        objs = np.array([ind.raw_objectives for ind in pareto_front])
 
-        # 【修复】如果没有指定参考点，使用最大值的1.1倍
         if reference_point is None:
             reference_point = np.max(objs, axis=0) * 1.1
 
         ref = np.array(reference_point)
-
-        # 归一化
         objs_norm, obj_min, obj_max = PerformanceMetrics._normalize_objectives(
             np.vstack([objs, ref.reshape(1, -1)])
         )
-        objs_norm = objs_norm[:-1]  # 去掉参考点
-        ref_norm = objs_norm[-1] if len(objs_norm) > 0 else np.array([1.1, 1.1])
-        ref_norm = np.array([1.1, 1.1])  # 归一化后参考点固定为(1.1, 1.1)
+        objs_norm = objs_norm[:-1]
+        ref_norm = np.array([1.1, 1.1])
 
-        # 过滤掉超过参考点的解
         valid_mask = np.all(objs_norm < ref_norm, axis=1)
         if not np.any(valid_mask):
             return 0.0
-
         objs_norm = objs_norm[valid_mask]
 
-        # 按第一个目标排序
         sorted_idx = np.argsort(objs_norm[:, 0])
         sorted_objs = objs_norm[sorted_idx]
 
@@ -371,7 +1029,6 @@ class PerformanceMetrics:
                 width = ref_norm[0] - sorted_objs[i, 0]
             else:
                 width = sorted_objs[i + 1, 0] - sorted_objs[i, 0]
-
             height = ref_norm[1] - sorted_objs[i, 1]
             if height > 0 and width > 0:
                 hv += width * height
@@ -380,364 +1037,464 @@ class PerformanceMetrics:
 
     @staticmethod
     def calculate_convergence(history: Dict) -> Dict:
-        """计算收敛性指标"""
-        best_costs = history['best_cost']
-        best_times = history['best_time']
-
-        if len(best_costs) == 0:
-            return {}
-
-        return {
-            'cost_improvement': (best_costs[0] - best_costs[-1]) / best_costs[0] * 100,
-            'time_improvement': (best_times[0] - best_times[-1]) / best_times[0] * 100,
-            'final_best_cost': best_costs[-1],
-            'final_best_time': best_times[-1],
-        }
+        result = {}
+        if 'best_cost' in history and history['best_cost']:
+            costs = history['best_cost']
+            result['final_cost'] = costs[-1]
+            result['cost_improvement'] = (costs[0] - costs[-1]) / max(abs(costs[0]), 1e-6) * 100
+        if 'best_time' in history and history['best_time']:
+            times = history['best_time']
+            result['final_time'] = times[-1]
+            result['time_improvement'] = (times[0] - times[-1]) / max(abs(times[0]), 1e-6) * 100
+        return result
 
 
-# ==================== 算法对比实验（修复版） ====================
+# ==================== 多算法对比实验（增强版）====================
 class AlgorithmComparison:
-    """INSGA-II vs 标准NSGA-II 对比实验（修复版）"""
+    """多算法对比实验框架（CDP统一版）"""
+
+    ALGORITHM_REGISTRY = {
+        'INSGA-II': INSGA_II,
+        'NSGA-II': StandardNSGAII,
+        'MOEA/D': MOEAD,
+        'SPEA2': SPEA2,
+        'MOPSO': MOPSO,
+    }
+
+    ALGORITHM_MARKERS = {
+        'INSGA-II': ('o', 'tab:blue'),
+        'NSGA-II': ('^', 'tab:orange'),
+        'MOEA/D': ('s', 'tab:green'),
+        'SPEA2': ('D', 'tab:red'),
+        'MOPSO': ('p', 'tab:purple'),
+    }
 
     @staticmethod
-    def run_comparison(problem, opt_config, n_runs: int = 1):
-        """运行对比实验"""
+    def run_comparison(problem, opt_config, n_runs: int = 1,
+                       algorithms: List[str] = None):
+        if algorithms is None:
+            algorithms = ['INSGA-II', 'NSGA-II', 'MOEA/D', 'SPEA2', 'MOPSO']
+
         print("=" * 80)
-        print("开始算法对比实验（修复版 - 使用一致的支配判断）")
+        print("多算法对比实验（CDP统一版）")
+        print(f"参与算法: {', '.join(algorithms)}")
         print(f"独立运行次数: {n_runs}")
         print("=" * 80)
 
-        insga_results = []
-        nsga_results = []
+        all_results = {name: [] for name in algorithms}
 
         for run in range(n_runs):
-            print(f"\n第 {run + 1}/{n_runs} 次运行")
-            print("-" * 80)
+            print(f"\n{'=' * 60}")
+            print(f"第 {run + 1}/{n_runs} 次独立运行")
+            print(f"{'=' * 60}")
 
-            print("\n运行 INSGA-II...")
-            insga = INSGA_II(problem, opt_config)
-            insga_history = insga.evolve()
-            insga_results.append({
-                'pareto_front': insga.best_solutions,
-                'history': insga_history,
-            })
-            print(f"  INSGA-II Pareto前沿规模: {len(insga.best_solutions)}")
+            for alg_name in algorithms:
+                print(f"\n运行 {alg_name}...")
+                alg_class = AlgorithmComparison.ALGORITHM_REGISTRY[alg_name]
+                alg = alg_class(problem, opt_config)
+                history = alg.evolve()
 
-            print("\n运行 标准NSGA-II（修复版）...")
-            nsga = StandardNSGAII(problem, opt_config)
-            nsga_history = nsga.evolve()
-            nsga_results.append({
-                'pareto_front': nsga.best_solutions,
-                'history': nsga_history,
-            })
-            print(f"  NSGA-II Pareto前沿规模: {len(nsga.best_solutions)}")
+                all_results[alg_name].append({
+                    'pareto_front': alg.best_solutions,
+                    'history': history,
+                })
 
-        return insga_results, nsga_results
+                n_feas = sum(1 for x in alg.best_solutions if x.constraint_violation < 1000)
+                print(f"  {alg_name} Pareto前沿: {len(alg.best_solutions)} (可行: {n_feas})")
+
+        return all_results
 
     @staticmethod
-    def plot_comparison(insga_results: List[Dict], nsga_results: List[Dict],
-                        save_path: str = None):
-        """绘制对比图表（修复版 - 增强空数据处理）"""
-        fig = plt.figure(figsize=(18, 14))
+    def _compute_unified_reference_point(all_results):
+        """计算所有算法统一的HV参考点"""
+        all_objs = []
+        for alg_name, runs in all_results.items():
+            for result in runs:
+                pf = result['pareto_front']
+                for ind in pf:
+                    all_objs.append(ind.raw_objectives.copy())
+
+        if all_objs:
+            all_objs = np.array(all_objs)
+            return list(np.max(all_objs, axis=0) * 1.1)
+        return None
+
+    @staticmethod
+    def plot_multi_comparison(all_results: Dict[str, List[Dict]],
+                              save_path: str = None):
+        """绘制多算法对比图表（修复版）"""
+        algorithms = list(all_results.keys())
+        n_algorithms = len(algorithms)
+        n_runs = max(len(v) for v in all_results.values())
+
+        # 计算统一参考点
+        unified_ref = AlgorithmComparison._compute_unified_reference_point(all_results)
+
+        fig = plt.figure(figsize=(20, 16))
+        fig.suptitle('多算法对比分析（CDP统一版）', fontsize=18, fontweight='bold', y=0.98)
 
         # ==================== 1. Pareto前沿对比 ====================
         ax1 = plt.subplot(2, 3, 1)
+        has_data = False
 
-        has_insga_data = False
-        has_nsga_data = False
+        for alg_name in algorithms:
+            marker, color = AlgorithmComparison.ALGORITHM_MARKERS.get(
+                alg_name, ('x', 'gray'))
 
-        for i, result in enumerate(insga_results):
-            pf = result['pareto_front']
-            if pf and len(pf) > 0:
-                has_insga_data = True
-                costs = [ind.objectives[0] for ind in pf]
-                times = [ind.objectives[1] for ind in pf]
-                ax1.scatter(costs, times, alpha=0.6, s=50, label=f'INSGA-II Run{i + 1}')
+            for i, result in enumerate(all_results[alg_name]):
+                pf = result['pareto_front']
+                if pf and len(pf) > 0:
+                    has_data = True
+                    # 使用 raw_objectives
+                    costs = [ind.raw_objectives[0] for ind in pf]
+                    times = [ind.raw_objectives[1] for ind in pf]
+                    label = f'{alg_name}' if i == 0 else None
+                    ax1.scatter(costs, times, alpha=0.6, s=40,
+                                marker=marker, color=color, label=label)
 
-        for i, result in enumerate(nsga_results):
-            pf = result['pareto_front']
-            if pf and len(pf) > 0:
-                has_nsga_data = True
-                costs = [ind.objectives[0] for ind in pf]
-                times = [ind.objectives[1] for ind in pf]
-                ax1.scatter(costs, times, alpha=0.6, s=50, marker='^',
-                            label=f'NSGA-II Run{i + 1}')
+        if has_data:
+            ax1.set_xlabel('总成本 (USD)', fontsize=12)
+            ax1.set_ylabel('总时间 (h)', fontsize=12)
+            ax1.set_title('(a) Pareto前沿对比', fontsize=14, fontweight='bold')
+            ax1.legend(fontsize=9, loc='best')
+            ax1.grid(True, alpha=0.3)
 
-        ax1.set_xlabel('运营成本 (USD)', fontsize=12)
-        ax1.set_ylabel('航行时间 (小时)', fontsize=12)
-        ax1.set_title('Pareto前沿对比', fontsize=14, fontweight='bold')
-        if has_insga_data or has_nsga_data:
-            ax1.legend()
-        else:
-            ax1.text(0.5, 0.5, '无有效数据', ha='center', va='center',
-                     transform=ax1.transAxes, fontsize=14, color='red')
-        ax1.grid(True, alpha=0.3)
-
-        # ==================== 2. 收敛曲线 - 成本 ====================
+        # ==================== 2. 成本收敛曲线 ====================
         ax2 = plt.subplot(2, 3, 2)
+        for alg_name in algorithms:
+            _, color = AlgorithmComparison.ALGORITHM_MARKERS.get(
+                alg_name, ('x', 'gray'))
 
-        for i, result in enumerate(insga_results):
-            if result['history']['best_cost']:
-                ax2.plot(result['history']['best_cost'], linewidth=2,
-                         label=f'INSGA-II Run{i + 1}')
+            all_costs = []
+            for result in all_results[alg_name]:
+                if 'best_cost' in result['history'] and result['history']['best_cost']:
+                    all_costs.append(result['history']['best_cost'])
 
-        for i, result in enumerate(nsga_results):
-            if result['history']['best_cost']:
-                ax2.plot(result['history']['best_cost'], linewidth=2, linestyle='--',
-                         label=f'NSGA-II Run{i + 1}')
+            if all_costs:
+                min_len = min(len(c) for c in all_costs)
+                costs_array = np.array([c[:min_len] for c in all_costs])
+                mean_costs = np.mean(costs_array, axis=0)
+                std_costs = np.std(costs_array, axis=0)
+                gens = np.arange(1, min_len + 1)
 
-        ax2.set_xlabel('代数', fontsize=12)
+                ax2.plot(gens, mean_costs, color=color, linewidth=2, label=alg_name)
+                if n_runs > 1:
+                    ax2.fill_between(gens, mean_costs - std_costs,
+                                     mean_costs + std_costs, alpha=0.15, color=color)
+
+        ax2.set_xlabel('迭代代数', fontsize=12)
         ax2.set_ylabel('最优成本 (USD)', fontsize=12)
-        ax2.set_title('成本收敛曲线', fontsize=14, fontweight='bold')
-        ax2.legend()
+        ax2.set_title('(b) 成本收敛曲线', fontsize=14, fontweight='bold')
+        ax2.legend(fontsize=9)
         ax2.grid(True, alpha=0.3)
 
-        # ==================== 3. 收敛曲线 - 时间 ====================
+        # ==================== 3. 时间收敛曲线 ====================
         ax3 = plt.subplot(2, 3, 3)
+        for alg_name in algorithms:
+            _, color = AlgorithmComparison.ALGORITHM_MARKERS.get(
+                alg_name, ('x', 'gray'))
 
-        for i, result in enumerate(insga_results):
-            if result['history']['best_time']:
-                ax3.plot(result['history']['best_time'], linewidth=2,
-                         label=f'INSGA-II Run{i + 1}')
+            all_times = []
+            for result in all_results[alg_name]:
+                if 'best_time' in result['history'] and result['history']['best_time']:
+                    all_times.append(result['history']['best_time'])
 
-        for i, result in enumerate(nsga_results):
-            if result['history']['best_time']:
-                ax3.plot(result['history']['best_time'], linewidth=2, linestyle='--',
-                         label=f'NSGA-II Run{i + 1}')
+            if all_times:
+                min_len = min(len(t) for t in all_times)
+                times_array = np.array([t[:min_len] for t in all_times])
+                mean_times = np.mean(times_array, axis=0)
+                std_times = np.std(times_array, axis=0)
+                gens = np.arange(1, min_len + 1)
 
-        ax3.set_xlabel('代数', fontsize=12)
-        ax3.set_ylabel('最优时间 (小时)', fontsize=12)
-        ax3.set_title('时间收敛曲线', fontsize=14, fontweight='bold')
-        ax3.legend()
+                ax3.plot(gens, mean_times, color=color, linewidth=2, label=alg_name)
+                if n_runs > 1:
+                    ax3.fill_between(gens, mean_times - std_times,
+                                     mean_times + std_times, alpha=0.15, color=color)
+
+        ax3.set_xlabel('迭代代数', fontsize=12)
+        ax3.set_ylabel('最优时间 (h)', fontsize=12)
+        ax3.set_title('(c) 时间收敛曲线', fontsize=14, fontweight='bold')
+        ax3.legend(fontsize=9)
         ax3.grid(True, alpha=0.3)
 
-        # ==================== 4. IGD指标对比（修复版） ====================
+        # ==================== 4. Hypervolume对比 ====================
         ax4 = plt.subplot(2, 3, 4)
+        hv_data = {}
+        for alg_name in algorithms:
+            hvs = []
+            for result in all_results[alg_name]:
+                pf = result['pareto_front']
+                if pf and len(pf) > 0:
+                    hv = PerformanceMetrics.calculate_hypervolume(pf, unified_ref)
+                    hvs.append(hv)
+            hv_data[alg_name] = hvs
 
-        # 合并所有解作为参考前沿
-        all_solutions = []
-        for result in insga_results + nsga_results:
-            if result['pareto_front']:
-                all_solutions.extend(result['pareto_front'])
+        valid_hv = {k: v for k, v in hv_data.items() if v}
+        if valid_hv:
+            labels = list(valid_hv.keys())
+            data = list(valid_hv.values())
+            colors = [AlgorithmComparison.ALGORITHM_MARKERS.get(
+                l, ('x', 'gray'))[1] for l in labels]
 
-        if all_solutions and insga_results[0]['history']['pareto_fronts']:
-            n_generations = len(insga_results[0]['history']['pareto_fronts'])
-            insga_igd_avg = []
-            nsga_igd_avg = []
+            bp = ax4.boxplot(data, labels=labels, patch_artist=True, widths=0.5)
+            for patch, color in zip(bp['boxes'], colors):
+                patch.set_facecolor(color)
+                patch.set_alpha(0.5)
 
-            for gen in range(n_generations):
-                gen_insga_igd = []
-                gen_nsga_igd = []
+            for i, (label, vals) in enumerate(valid_hv.items()):
+                x = np.random.normal(i + 1, 0.04, len(vals))
+                ax4.scatter(x, vals, alpha=0.7, s=30, color=colors[i], zorder=5)
 
-                for result in insga_results:
-                    if gen < len(result['history']['pareto_fronts']):
-                        pf = result['history']['pareto_fronts'][gen]
-                        if pf and len(pf) > 0:
-                            igd = PerformanceMetrics.calculate_igd(pf, all_solutions)
-                            if igd != float('inf'):
-                                gen_insga_igd.append(igd)
+        ax4.set_ylabel('Hypervolume', fontsize=12)
+        ax4.set_title('(d) Hypervolume对比 (越大越好)', fontsize=14, fontweight='bold')
+        ax4.grid(True, alpha=0.3, axis='y')
 
-                for result in nsga_results:
-                    if gen < len(result['history']['pareto_fronts']):
-                        pf = result['history']['pareto_fronts'][gen]
-                        if pf and len(pf) > 0:
-                            igd = PerformanceMetrics.calculate_igd(pf, all_solutions)
-                            if igd != float('inf'):
-                                gen_nsga_igd.append(igd)
-
-                insga_igd_avg.append(np.mean(gen_insga_igd) if gen_insga_igd else np.nan)
-                nsga_igd_avg.append(np.mean(gen_nsga_igd) if gen_nsga_igd else np.nan)
-
-            generations = range(n_generations)
-            ax4.plot(generations, insga_igd_avg, linewidth=2, label='INSGA-II')
-            ax4.plot(generations, nsga_igd_avg, linewidth=2, linestyle='--', label='NSGA-II')
-        else:
-            ax4.text(0.5, 0.5, '无有效数据计算IGD', ha='center', va='center',
-                     transform=ax4.transAxes, fontsize=12, color='red')
-
-        ax4.set_xlabel('代数', fontsize=12)
-        ax4.set_ylabel('IGD (归一化)', fontsize=12)
-        ax4.set_title('IGD指标对比 (越小越好)', fontsize=14, fontweight='bold')
-        ax4.legend()
-        ax4.grid(True, alpha=0.3)
-
-        # ==================== 5. Spacing指标对比（修复版） ====================
+        # ==================== 5. Spacing对比 ====================
         ax5 = plt.subplot(2, 3, 5)
+        sp_data = {}
+        for alg_name in algorithms:
+            sps = []
+            for result in all_results[alg_name]:
+                pf = result['pareto_front']
+                if pf and len(pf) >= 2:
+                    sp = PerformanceMetrics.calculate_spacing(pf)
+                    if sp != float('inf'):
+                        sps.append(sp)
+            sp_data[alg_name] = sps
 
-        print("\n计算Spacing指标...")
-        print("-" * 40)
+        valid_sp = {k: v for k, v in sp_data.items() if v}
+        if valid_sp:
+            labels = list(valid_sp.keys())
+            data = list(valid_sp.values())
+            colors = [AlgorithmComparison.ALGORITHM_MARKERS.get(
+                l, ('x', 'gray'))[1] for l in labels]
 
-        insga_spacing = []
-        for i, result in enumerate(insga_results):
-            if result['pareto_front'] and len(result['pareto_front']) >= 2:
-                print(f"INSGA-II Run{i + 1}:")
-                sp = PerformanceMetrics.calculate_spacing(result['pareto_front'])
-                insga_spacing.append(sp)
-            else:
-                print(f"INSGA-II Run{i + 1}: 前沿规模不足，跳过")
-                insga_spacing.append(0)
+            bp = ax5.boxplot(data, labels=labels, patch_artist=True, widths=0.5)
+            for patch, color in zip(bp['boxes'], colors):
+                patch.set_facecolor(color)
+                patch.set_alpha(0.5)
 
-        nsga_spacing = []
-        for i, result in enumerate(nsga_results):
-            if result['pareto_front'] and len(result['pareto_front']) >= 2:
-                print(f"NSGA-II Run{i + 1}:")
-                sp = PerformanceMetrics.calculate_spacing(result['pareto_front'])
-                nsga_spacing.append(sp)
-            else:
-                print(f"NSGA-II Run{i + 1}: 前沿规模不足，跳过")
-                nsga_spacing.append(0)
+            for i, (label, vals) in enumerate(valid_sp.items()):
+                x = np.random.normal(i + 1, 0.04, len(vals))
+                ax5.scatter(x, vals, alpha=0.7, s=30, color=colors[i], zorder=5)
 
-        print("-" * 40)
-
-        # 【修复】即使部分为0也绘图
-        if insga_spacing or nsga_spacing:
-            n_runs = max(len(insga_spacing), len(nsga_spacing))
-            x_pos = np.arange(n_runs)
-            width = 0.35
-
-            # 填充到相同长度
-            while len(insga_spacing) < n_runs:
-                insga_spacing.append(0)
-            while len(nsga_spacing) < n_runs:
-                nsga_spacing.append(0)
-
-            bars1 = ax5.bar(x_pos - width / 2, insga_spacing, width,
-                            label='INSGA-II', alpha=0.8, color='steelblue')
-            bars2 = ax5.bar(x_pos + width / 2, nsga_spacing, width,
-                            label='NSGA-II', alpha=0.8, color='coral')
-
-            # 添加数值标签
-            for bar, val in zip(bars1, insga_spacing):
-                if val > 0:
-                    ax5.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
-                             f'{val:.3f}', ha='center', va='bottom', fontsize=9)
-            for bar, val in zip(bars2, nsga_spacing):
-                if val > 0:
-                    ax5.text(bar.get_x() + bar.get_width() / 2, bar.get_height(),
-                             f'{val:.3f}', ha='center', va='bottom', fontsize=9)
-
-            ax5.set_xlabel('运行次数', fontsize=12)
-            ax5.set_ylabel('Spacing (归一化)', fontsize=12)
-            ax5.set_title('Spacing指标对比 (越小越好)', fontsize=14, fontweight='bold')
-            ax5.set_xticks(x_pos)
-            ax5.set_xticklabels([f'Run{i + 1}' for i in range(n_runs)])
-            ax5.legend()
-            ax5.grid(True, alpha=0.3, axis='y')
-        else:
-            ax5.text(0.5, 0.5, '无有效数据计算Spacing', ha='center', va='center',
-                     transform=ax5.transAxes, fontsize=12, color='red')
+        ax5.set_ylabel('Spacing', fontsize=12)
+        ax5.set_title('(e) Spacing对比 (越小越好)', fontsize=14, fontweight='bold')
+        ax5.grid(True, alpha=0.3, axis='y')
 
         # ==================== 6. 性能汇总表 ====================
         ax6 = plt.subplot(2, 3, 6)
         ax6.axis('off')
 
-        # 计算平均指标
-        insga_costs = [min(ind.objectives[0] for ind in r['pareto_front'])
-                       for r in insga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
-        nsga_costs = [min(ind.objectives[0] for ind in r['pareto_front'])
-                      for r in nsga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
+        col_labels = ['指标'] + algorithms
+        table_data = []
 
-        insga_times = [min(ind.objectives[1] for ind in r['pareto_front'])
-                       for r in insga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
-        nsga_times = [min(ind.objectives[1] for ind in r['pareto_front'])
-                      for r in nsga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
+        # 平均最优成本（raw）
+        row_cost = ['平均最优成本']
+        for alg_name in algorithms:
+            costs = []
+            for r in all_results[alg_name]:
+                pf = r['pareto_front']
+                if pf and len(pf) > 0:
+                    costs.append(min(ind.raw_objectives[0] for ind in pf))
+            row_cost.append(f'{np.mean(costs):.0f}' if costs else 'N/A')
+        table_data.append(row_cost)
 
-        insga_pf_sizes = [len(r['pareto_front']) for r in insga_results if r['pareto_front']]
-        nsga_pf_sizes = [len(r['pareto_front']) for r in nsga_results if r['pareto_front']]
+        # 平均最优时间（raw）
+        row_time = ['平均最优时间']
+        for alg_name in algorithms:
+            times = []
+            for r in all_results[alg_name]:
+                pf = r['pareto_front']
+                if pf and len(pf) > 0:
+                    times.append(min(ind.raw_objectives[1] for ind in pf))
+            row_time.append(f'{np.mean(times):.1f}h' if times else 'N/A')
+        table_data.append(row_time)
 
-        # 【新增】计算Hypervolume
-        insga_hv = [PerformanceMetrics.calculate_hypervolume(r['pareto_front'])
-                    for r in insga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
-        nsga_hv = [PerformanceMetrics.calculate_hypervolume(r['pareto_front'])
-                   for r in nsga_results if r['pareto_front'] and len(r['pareto_front']) > 0]
+        # 平均前沿规模
+        row_pf = ['平均前沿规模']
+        for alg_name in algorithms:
+            sizes = [len(r['pareto_front']) for r in all_results[alg_name]
+                     if r['pareto_front']]
+            row_pf.append(f'{np.mean(sizes):.1f}' if sizes else 'N/A')
+        table_data.append(row_pf)
 
-        if insga_costs and nsga_costs:
-            insga_avg_cost = np.mean(insga_costs)
-            nsga_avg_cost = np.mean(nsga_costs)
-            insga_avg_time = np.mean(insga_times)
-            nsga_avg_time = np.mean(nsga_times)
-            insga_avg_pf_size = np.mean(insga_pf_sizes)
-            nsga_avg_pf_size = np.mean(nsga_pf_sizes)
+        # 平均HV（统一参考点）
+        row_hv = ['平均HV']
+        for alg_name in algorithms:
+            hvs = hv_data.get(alg_name, [])
+            row_hv.append(f'{np.mean(hvs):.4f}' if hvs else 'N/A')
+        table_data.append(row_hv)
 
-            cost_improve = (nsga_avg_cost - insga_avg_cost) / nsga_avg_cost * 100
-            time_improve = (nsga_avg_time - insga_avg_time) / nsga_avg_time * 100
-            pf_improve = (insga_avg_pf_size - nsga_avg_pf_size) / max(nsga_avg_pf_size, 1) * 100
+        # 平均Spacing
+        row_sp = ['平均Spacing']
+        for alg_name in algorithms:
+            sps = sp_data.get(alg_name, [])
+            row_sp.append(f'{np.mean(sps):.4f}' if sps else 'N/A')
+        table_data.append(row_sp)
 
-            table_data = [
-                ['指标', 'INSGA-II', 'NSGA-II', '改进%'],
-                ['平均最优成本 (USD)', f'{insga_avg_cost:.2f}', f'{nsga_avg_cost:.2f}',
-                 f'{cost_improve:+.2f}%'],
-                ['平均最优时间 (h)', f'{insga_avg_time:.2f}', f'{nsga_avg_time:.2f}',
-                 f'{time_improve:+.2f}%'],
-                ['平均Pareto前沿规模', f'{insga_avg_pf_size:.1f}', f'{nsga_avg_pf_size:.1f}',
-                 f'{pf_improve:+.2f}%'],
-            ]
+        table = ax6.table(cellText=table_data, colLabels=col_labels,
+                          loc='center', cellLoc='center')
+        table.auto_set_font_size(False)
+        table.set_fontsize(9)
+        table.scale(1, 1.8)
 
-            # 添加Spacing
-            insga_spacing_valid = [s for s in insga_spacing if s > 0]
-            nsga_spacing_valid = [s for s in nsga_spacing if s > 0]
-            if insga_spacing_valid and nsga_spacing_valid:
-                insga_sp_mean = np.mean(insga_spacing_valid)
-                nsga_sp_mean = np.mean(nsga_spacing_valid)
-                spacing_improve = (nsga_sp_mean - insga_sp_mean) / max(nsga_sp_mean, 0.001) * 100
-                table_data.append(['平均Spacing', f'{insga_sp_mean:.4f}',
-                                   f'{nsga_sp_mean:.4f}', f'{spacing_improve:+.2f}%'])
+        for j in range(len(col_labels)):
+            table[(0, j)].set_facecolor('#4CAF50')
+            table[(0, j)].set_text_props(weight='bold', color='white')
 
-            # 添加Hypervolume
-            if insga_hv and nsga_hv:
-                insga_hv_mean = np.mean(insga_hv)
-                nsga_hv_mean = np.mean(nsga_hv)
-                hv_improve = (insga_hv_mean - nsga_hv_mean) / max(nsga_hv_mean, 0.001) * 100
-                table_data.append(['平均Hypervolume', f'{insga_hv_mean:.4f}',
-                                   f'{nsga_hv_mean:.4f}', f'{hv_improve:+.2f}%'])
+        for i in range(1, len(table_data) + 1):
+            for j in range(len(col_labels)):
+                if i % 2 == 0:
+                    table[(i, j)].set_facecolor('#f0f0f0')
 
-            table = ax6.table(cellText=table_data, loc='center', cellLoc='center',
-                              colWidths=[0.3, 0.25, 0.25, 0.2])
-            table.auto_set_font_size(False)
-            table.set_fontsize(10)
-            table.scale(1, 2)
+        ax6.set_title('(f) 性能指标汇总', fontsize=14, fontweight='bold', pad=20)
 
-            # 表头样式
-            for i in range(4):
-                table[(0, i)].set_facecolor('#4CAF50')
-                table[(0, i)].set_text_props(weight='bold', color='white')
-
-            # 根据改进情况着色
-            for row in range(1, len(table_data)):
-                improve_str = table_data[row][3]
-                try:
-                    improve_val = float(improve_str.replace('%', '').replace('+', ''))
-                    if improve_val > 0:
-                        table[(row, 3)].set_facecolor('#c8e6c9')  # 浅绿
-                    elif improve_val < 0:
-                        table[(row, 3)].set_facecolor('#ffcdd2')  # 浅红
-                except:
-                    pass
-
-        else:
-            ax6.text(0.5, 0.5, '数据不足，无法生成汇总表', ha='center', va='center',
-                     transform=ax6.transAxes, fontsize=12, color='red')
-
-        ax6.set_title('性能指标汇总', fontsize=14, fontweight='bold', pad=20)
-
-        plt.tight_layout()
+        plt.tight_layout(rect=[0, 0, 1, 0.95])
 
         if save_path:
             plt.savefig(save_path, dpi=300, bbox_inches='tight')
             print(f"\n对比图表已保存至: {save_path}")
 
         plt.show()
+        return fig
 
+    @staticmethod
+    def print_statistical_summary(all_results: Dict[str, List[Dict]]):
+        """打印统计汇总表"""
+        algorithms = list(all_results.keys())
+        n_runs = max(len(v) for v in all_results.values())
 
-# ==================== 使用示例 ====================
-if __name__ == "__main__":
-    print("算法对比与性能分析工具（修复版）已加载")
-    print("=" * 60)
-    print("修复内容:")
-    print("1. ✓ Spacing/IGD计算增加目标值归一化")
-    print("2. ✓ 空数据处理增强（不再出现空图）")
-    print("3. ✓ 新增Spread指标和Hypervolume")
-    print("4. ✓ 增加调试输出帮助定位问题")
-    print("5. ✓ 汇总表根据改进情况着色")
-    print("6. ✓ 【新增修复】StandardNSGAII使用传统Pareto支配判断")
-    print("=" * 60)
+        # 计算统一参考点
+        unified_ref = AlgorithmComparison._compute_unified_reference_point(all_results)
+
+        print("\n" + "=" * 100)
+        print("多算法统计汇总（均值 ± 标准差）- raw_objectives")
+        print("=" * 100)
+
+        metrics = {}
+        for alg_name in algorithms:
+            costs, times, hvs, spacings, spreads, pf_sizes = [], [], [], [], [], []
+
+            for r in all_results[alg_name]:
+                pf = r['pareto_front']
+                if pf and len(pf) > 0:
+                    costs.append(min(ind.raw_objectives[0] for ind in pf))
+                    times.append(min(ind.raw_objectives[1] for ind in pf))
+                    hvs.append(PerformanceMetrics.calculate_hypervolume(pf, unified_ref))
+                    pf_sizes.append(len(pf))
+
+                    if len(pf) >= 2:
+                        sp = PerformanceMetrics.calculate_spacing(pf)
+                        spacings.append(sp if sp != float('inf') else 0)
+                        sd = PerformanceMetrics.calculate_spread(pf)
+                        spreads.append(sd if sd != float('inf') else 0)
+
+            metrics[alg_name] = {
+                'cost': np.array(costs),
+                'time': np.array(times),
+                'hv': np.array(hvs),
+                'spacing': np.array(spacings),
+                'spread': np.array(spreads),
+                'pf_size': np.array(pf_sizes),
+            }
+
+        metric_names = [
+            ('cost', '最优成本(USD)', '越小越好'),
+            ('time', '最优时间(h)', '越小越好'),
+            ('hv', 'Hypervolume', '越大越好'),
+            ('spacing', 'Spacing', '越小越好'),
+            ('spread', 'Spread', '越小越好'),
+            ('pf_size', '前沿规模', '越大越好'),
+        ]
+
+        header = f"{'指标':<20}"
+        for alg_name in algorithms:
+            header += f"{'|':>2} {alg_name:<22}"
+        print(header)
+        print("-" * (20 + 24 * len(algorithms)))
+
+        for key, name, direction in metric_names:
+            row = f"{name:<20}"
+            for alg_name in algorithms:
+                data = metrics[alg_name][key]
+                if len(data) > 0:
+                    mean_val = np.mean(data)
+                    std_val = np.std(data) if len(data) > 1 else 0
+                    if key in ['cost']:
+                        row += f"| {mean_val:>10.0f} ± {std_val:<8.0f}"
+                    elif key in ['time']:
+                        row += f"| {mean_val:>10.1f} ± {std_val:<8.1f}"
+                    elif key in ['pf_size']:
+                        row += f"| {mean_val:>10.1f} ± {std_val:<8.1f}"
+                    else:
+                        row += f"| {mean_val:>10.4f} ± {std_val:<8.4f}"
+                else:
+                    row += f"|{'N/A':>22}"
+            print(row)
+
+        print("=" * 100)
+
+        # Wilcoxon秩和检验
+        if 'INSGA-II' in algorithms and n_runs >= 5:
+            print("\nWilcoxon秩和检验（INSGA-II vs 其他算法，α=0.05）")
+            print("-" * 80)
+
+            try:
+                from scipy.stats import ranksums
+
+                base_alg = 'INSGA-II'
+                for key, name, direction in metric_names:
+                    base_data = metrics[base_alg][key]
+                    if len(base_data) < 5:
+                        continue
+
+                    print(f"\n{name} ({direction}):")
+                    for alg_name in algorithms:
+                        if alg_name == base_alg:
+                            continue
+                        comp_data = metrics[alg_name][key]
+                        if len(comp_data) < 5:
+                            print(f"  vs {alg_name}: 数据不足")
+                            continue
+
+                        min_len = min(len(base_data), len(comp_data))
+                        stat, p_value = ranksums(base_data[:min_len],
+                                                 comp_data[:min_len])
+
+                        base_mean = np.mean(base_data)
+                        comp_mean = np.mean(comp_data)
+
+                        if direction == '越大越好':
+                            better = base_mean > comp_mean
+                        else:
+                            better = base_mean < comp_mean
+
+                        sig = "显著" if p_value < 0.05 else "不显著"
+                        win = "INSGA-II胜" if better else f"{alg_name}胜"
+
+                        print(f"  vs {alg_name}: p={p_value:.4f} ({sig}) - "
+                              f"INSGA-II={base_mean:.4f}, "
+                              f"{alg_name}={comp_mean:.4f} → {win}")
+
+            except ImportError:
+                print("  安装scipy以启用统计检验")
+
+        print("\n" + "=" * 100)
+
+    # ==================== 兼容旧接口 ====================
+    @staticmethod
+    def run_comparison_legacy(problem, opt_config, n_runs: int = 1):
+        all_results = AlgorithmComparison.run_comparison(
+            problem, opt_config, n_runs,
+            algorithms=['INSGA-II', 'NSGA-II']
+        )
+        return all_results['INSGA-II'], all_results['NSGA-II']
+
+    @staticmethod
+    def plot_comparison(insga_results, nsga_results, save_path=None):
+        all_results = {
+            'INSGA-II': insga_results,
+            'NSGA-II': nsga_results,
+        }
+        return AlgorithmComparison.plot_multi_comparison(all_results, save_path)
