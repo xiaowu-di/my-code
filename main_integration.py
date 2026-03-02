@@ -699,7 +699,6 @@ def main():
     print("  3. 完整航程规划 (滚动时域)")
     print("  4. 出发时刻敏感性分析 (不同出发时间对比)")
     print("  5. 运行全部实验")
-    print("  6. 仅保存/更新GEBCO双栅格")
 
     choice = input("\n请输入选项 (1-6): ").strip()
 
